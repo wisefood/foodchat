@@ -168,5 +168,9 @@ def scored_from_plan(meal_plan, score: int = 0, reasoning: str = ""):
                     name = f"day {day.day} {name}"
                 if len(meal.plates) > 1:
                     name = f"{name} ({getattr(plate, 'role', 'main')})"
+                if name in slots:
+                    # A split meal: two mains, one per group of diners. Both
+                    # are on the table, so both are judged.
+                    name = f"{name} #{sum(1 for k in slots if k.startswith(name))}"
                 slots[name] = plate.to_candidate()
     return ScoredPlan(score=score, reasoning=reasoning, slots=slots)

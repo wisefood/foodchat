@@ -599,6 +599,17 @@ class ChatService:
             feedback_history=signals.history_text,
         )
         if not plans:
+            # A household whose combined restrictions left a slot with no
+            # recipe at all may still be fed: part of the table gets its own
+            # dish there. Only `NoSharedDish` (a slot came back empty) can
+            # reach this; any other empty result is apologised for as before.
+            split_day = self._split_day(session_id, profile, plans)
+            if split_day is not None:
+                return self._generate_structured(
+                    session_id, words, profile, PlanSpec.default(), pinned,
+                    seed_note, signals, is_refinement,
+                    prepared=split_day, split=True, brief=brief, pantry=pantry,
+                )
             logger.warning("[%s] No candidate plans — returning apology.", session_id)
             apology = no_plan_message(profile)
             self.session_service.add_message(session_id, "assistant", apology)
@@ -792,6 +803,11 @@ class ChatService:
         seed_note: Optional[str],
         signals,
         is_refinement: bool,
+        *,
+        prepared: Optional[MealPlan] = None,
+        split: bool = False,
+        brief=None,
+        pantry: Optional[list] = None,
     ) -> Tuple[str, bool, Optional[MealPlan]]:
         """Generate and store a plan whose shape the classic path cannot say.
 
@@ -799,19 +815,28 @@ class ChatService:
         shape that was built, the concerns the spec raised (three desserts in
         a day gets a sentence, not silent compliance), and the anchors that
         were honoured. The writer phrases; it does not invent.
+
+        ``prepared`` is a plan already built — the split day
+        (`PlanningPipeline.split_day`) — which is then enriched, explained,
+        verified, repaired, stored and announced by exactly this code. With
+        it come the ``brief`` and ``pantry`` the classic path already worked
+        out (the pantry was popped from the profile by `generate`), and
+        ``split``, which changes only what the reply is told.
         """
         excluded = list(signals.downvoted_recipe_ids or []) + list(
             profile.get("_excluded_recipe_ids") or []
         )
         # Before plan_structured pops "_pantry" — coverage badges need it.
-        pantry = pantry_service.normalize_items(profile.get("_pantry") or [])
+        if pantry is None:
+            pantry = pantry_service.normalize_items(profile.get("_pantry") or [])
 
         # The brief: what this plan is trying to do, written down before a
         # single recipe is fetched. Deterministic on its own; the strategist
         # only ever adds to it, and only values the corpus actually carries.
-        brief = self._brief_for(final_query, profile, spec)
+        if brief is None:
+            brief = self._brief_for(final_query, profile, spec)
 
-        meal_plan = self.pipeline.plan_structured(
+        meal_plan = prepared if prepared is not None else self.pipeline.plan_structured(
             profile, spec, exclude_recipe_ids=excluded, pinned=pinned,
             avoid_recent=self._avoid_for(session_id, is_refinement),
             # Same page walk as the classic path. A shaped plan has more plates
@@ -923,6 +948,11 @@ class ChatService:
                 ], report)
             repair_note = plan_repair.describe(outcome)
 
+        # Who eats what on a split meal: the "just for …" chips and the
+        # ledger row. After the repair pass, so they describe the plates the
+        # member is given. Nothing happens on a plan with no marked plate.
+        split_meals = transparency.apply_split_notes(meal_plan, profile)
+
         if is_refinement:
             # `is_refinement` was accepted and never used: every refinement
             # called add_prepared_meal_plan, which starts a fresh canvas, so
@@ -940,25 +970,41 @@ class ChatService:
                 session_id, meal_plan
             )
             logger.info(
-                "[%s] Structured plan %s stored (%s).",
-                session_id, meal_plan.id, spec.describe(),
+                "[%s] %s %s stored (%s).",
+                session_id, "Split day" if split else "Structured plan",
+                meal_plan.id, spec.describe(),
             )
 
         concerns = spec.concerns()
-        facts = {
-            "action": "structured_plan",
-            "shape": spec.describe(),
-            "day_one": {
-                meal.meal_type: [plate.title for plate in meal.plates]
-                for meal in (meal_plan.days[0].meals if meal_plan.days else [])
-            },
-            "seed_note": seed_note,
-            # The spec's own reservations — the assistant must say them, not
-            # build three desserts silently. The member asked for guidance as
-            # well as obedience.
-            "concerns": concerns,
-            "notes": meal_plan.reasoning[:300],
-        }
+        if split:
+            # A daily plan, said the way the classic path says one, plus who
+            # eats what. "not ranked" in the notes is true: no grader ran.
+            facts = {
+                "action": "refined_daily_plan" if is_refinement else "new_daily_plan",
+                "meals": {
+                    meal.meal_type: " / ".join(plate.title for plate in meal.plates)
+                    for meal in (meal_plan.days[0].meals if meal_plan.days else [])
+                },
+                "split_meals": split_meals,
+                "seed_note": seed_note,
+                "cooking_for": profile.get("cooking_for_names") or [],
+                "notes": meal_plan.reasoning[:300],
+            }
+        else:
+            facts = {
+                "action": "structured_plan",
+                "shape": spec.describe(),
+                "day_one": {
+                    meal.meal_type: [plate.title for plate in meal.plates]
+                    for meal in (meal_plan.days[0].meals if meal_plan.days else [])
+                },
+                "seed_note": seed_note,
+                # The spec's own reservations — the assistant must say them,
+                # not build three desserts silently. The member asked for
+                # guidance as well as obedience.
+                "concerns": concerns,
+                "notes": meal_plan.reasoning[:300],
+            }
         # The ledger this path now builds, split by status like the classic
         # path — so a relaxed constraint cannot be announced as honoured, and
         # the reply can say plainly what could not be met.
@@ -994,7 +1040,16 @@ class ChatService:
             }
         if repair_note:
             facts["repair"] = repair_note
-        fallback_parts = [f"Here's your plan — {spec.describe()}."]
+        if split and split_meals:
+            fallback_parts = [
+                "Here's your meal plan for today! No single dish suited everyone "
+                "at the table for " + ", ".join(
+                    sentence.split(":", 1)[0] for sentence in split_meals
+                ) + ", so part of the table has its own dish there: "
+                + "; ".join(split_meals) + "."
+            ]
+        else:
+            fallback_parts = [f"Here's your plan — {spec.describe()}."]
         if seed_note:
             fallback_parts.append(seed_note)
         if pantry_note:
@@ -1009,6 +1064,30 @@ class ChatService:
         )
         self.session_service.add_message(session_id, "assistant", formatted)
         return formatted, False, meal_plan
+
+    def _split_day(self, session_id: str, profile: dict, shortfall) -> Optional[MealPlan]:
+        """The pipeline's split day for an empty slot, or None.
+
+        Asked only with `generate`'s `NoSharedDish`; a plain empty result, a
+        pipeline that predates splitting (every test fake) or a split that
+        fails all mean None, and the turn ends with the apology it always
+        did. A failure here is logged and never raised: the apology is a
+        worse answer than a split day and a better one than an error.
+        """
+        split_day = getattr(self.pipeline, "split_day", None)
+        if not callable(split_day) or not getattr(shortfall, "empty_slots", None):
+            return None
+        try:
+            plan = split_day(profile, shortfall)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("[%s] Split day failed: %s", session_id, exc)
+            return None
+        if plan is not None:
+            logger.info(
+                "[%s] No dish for everyone at %s — serving a split day.",
+                session_id, ", ".join(shortfall.empty_slots),
+            )
+        return plan
 
     def _brief_for(self, query: str, profile: dict, spec=None):
         """The brief for this request: deterministic, then adjusted by reasoning.

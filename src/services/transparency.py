@@ -42,35 +42,16 @@ def match_reasons(
                 else "one of " + _names([f"{name}'s" for name in whose]) + " favorites",
             })
 
-    text = (ingredients_text or "").lower()
     memory_values = {
         str(e.get("value", "")).lower()
         for e in (profile.get("memory_log") or [])
         if e.get("kind") in ("like", "cuisine")
     }
-    # The pantry's matcher, not a substring test.
-    #
-    # `"ham" in "graham flour"` is True, and so are "egg" in eggplant, "corn"
-    # in peppercorns and "rice" in liquorice — so a chocolate loaf carried "you
-    # like beef" and a steak relish "you like broccoli". A chip is a CLAIM about
-    # why a dish is on the plan, and this one was inventing them.
-    #
-    # `matched_items` is what the pantry already uses to decide whether a member
-    # has an ingredient: word boundaries and singular/plural, one definition of
-    # "the text mentions this" shared by both.
-    from services.pantry_service import matched_items
-
-    from services.candidates_client import PLANT_DAIRY
-
-    # "coconut milk" is not the milk somebody likes, nor "peanut butter" their
-    # butter: a korma carried "you like milk" on the strength of its coconut.
-    dairy_free_text = PLANT_DAIRY.sub(" ", text)
     likers = _likers(profile)
 
     for like in profile.get("food_likes") or []:
         like_l = str(like).lower()
-        searched = dairy_free_text if like_l in _DAIRY_WORDS else text
-        if like_l and matched_items(searched, [like_l]):
+        if like_l and mentions_like(ingredients_text, like_l):
             who = likers.get(like_l)
             if who:
                 # Another diner's like, not the session member's: say whose.
@@ -89,8 +70,143 @@ def match_reasons(
 _DAIRY_WORDS = {"milk", "butter", "cream", "cheese", "yogurt", "yoghurt", "dairy"}
 
 
+def mentions_like(text: str, like: str) -> bool:
+    """Whether a dish's text mentions something a diner likes.
+
+    The one definition of "this dish has what they like", shared by the like
+    chips above and by per-diner utility (`models.household.diner_utility`),
+    so a dish can never score as liked without the chip saying so, or the
+    other way round.
+
+    The pantry's matcher, not a substring test. `"ham" in "graham flour"` is
+    True, and so are "egg" in eggplant, "corn" in peppercorns and "rice" in
+    liquorice — so a chocolate loaf carried "you like beef" and a steak relish
+    "you like broccoli". `matched_items` uses word boundaries and
+    singular/plural, as the pantry does when it decides whether a member has an
+    ingredient.
+
+    "coconut milk" is not the milk somebody likes, nor "peanut butter" their
+    butter: a korma carried "you like milk" on the strength of its coconut. So
+    plant dairy is masked before a dairy word is looked for.
+    """
+    from services.candidates_client import PLANT_DAIRY
+    from services.pantry_service import matched_items
+
+    like_l = str(like or "").strip().lower()
+    if not like_l:
+        return False
+    haystack = (text or "").lower()
+    if like_l in _DAIRY_WORDS:
+        haystack = PLANT_DAIRY.sub(" ", haystack)
+    return bool(matched_items(haystack, [like_l]))
+
+
 def _names(names: list[str]) -> str:
     return names[0] if len(names) == 1 else ", ".join(names[:-1]) + " and " + names[-1]
+
+
+# --------------------------------------------------------------------------- #
+# Split meals: part of the table has its own dish                            #
+# --------------------------------------------------------------------------- #
+#
+# One wording for the daily and the weekly plan. A meal is split only when no
+# recipe suited everyone at the table (HOUSEHOLD_SPLIT_SLOTS_PLAN.md, trigger
+# A); its plates carry `eaten_by`. Everything here is read off the plates, so a
+# reloaded or edited plan explains itself the same way a fresh one does, and a
+# plan with no marked plate gets nothing.
+
+SPLIT_LEDGER_KEY = "split_meals"
+
+
+def diner_names(profile: dict) -> dict[str, str]:
+    """Member id -> display name for the session's household, or {}."""
+    from models.household import HouseholdContext
+
+    household = HouseholdContext.from_profile(profile)
+    if household is None:
+        return {}
+    return {d.key: (d.name or d.key) for d in household.diners}
+
+
+def split_chip(names: list[str]) -> dict:
+    """"just for audit-base" — first on a plate only some of the table eats."""
+    names = [str(n) for n in names if str(n)]
+    label = (
+        texts.say("reason.split_for", names=texts.names(names)) if texts.active()
+        else f"just for {_names(names)}"
+    )
+    return {"kind": "diner", "label": label}
+
+
+def split_ledger_row(meals: list) -> dict:
+    """The one row that says one dish for everyone was not possible.
+
+    ``meals`` is ``[(slot label, [(names, titles), ...]), ...]``, groups in
+    plate order (the session member's first). `relaxed`, so the reply hears
+    it among what could not be honoured.
+    """
+    described = []
+    for label, groups in meals:
+        who = "; ".join(f"{_names(names)}: {', '.join(titles)}" for names, titles in groups)
+        described.append(f"{label} ({who})")
+    return {
+        "constraint": "one dish for the whole table",
+        "type": "soft",
+        "status": "relaxed",
+        "source": "this table's restrictions",
+        "detail": (
+            f"No recipe suited everyone at the table for {len(meals)} meal(s), "
+            "so part of the table has its own dish: " + "; ".join(described)
+        ),
+        "key": SPLIT_LEDGER_KEY,
+    }
+
+
+def apply_split_notes(meal_plan, profile: dict) -> list[str]:
+    """Explain a daily plan's split meals, in place. Returns one sentence per
+    split meal for the reply ("dinner: Liza — Lamb roast; …"), [] for a plan
+    without one, which is then left exactly as it was.
+
+    Puts the "just for …" chip first on every marked plate and appends the
+    `split_meals` ledger row. Idempotent: a chip already there is not added
+    twice, and an existing row is replaced.
+    """
+    from models.household import plate_eaten_by
+
+    names = diner_names(profile)
+    days = list(getattr(meal_plan, "day_plans", None) or [])
+    meals: list = []
+    sentences: list[str] = []
+    for day in days:
+        for meal in day.meals:
+            marked = [p for p in meal.plates if plate_eaten_by(p)]
+            if not marked:
+                continue
+            groups: list = []
+            for plate in marked:
+                who = [names.get(m, m) for m in plate_eaten_by(plate)]
+                chip = split_chip(who)
+                plate.match_reasons = [chip] + [
+                    r for r in (plate.match_reasons or []) if r.get("label") != chip["label"]
+                ]
+                group = next((g for g in groups if g[0] == who), None)
+                if group is None:
+                    groups.append((who, [plate.title]))
+                else:
+                    group[1].append(plate.title)
+            label = meal.meal_type if len(days) == 1 else f"day {day.day} {meal.meal_type}"
+            meals.append((label, groups))
+            sentences.append(
+                f"{label}: " + "; ".join(
+                    f"{_names(who)} — {', '.join(titles)}" for who, titles in groups
+                )
+            )
+    if meals:
+        meal_plan.constraints_applied = [
+            row for row in (meal_plan.constraints_applied or [])
+            if row.get("key") != SPLIT_LEDGER_KEY
+        ] + [split_ledger_row(meals)]
+    return sentences
 
 
 def _likers(profile: dict) -> dict[str, list[str]]:
@@ -589,14 +705,18 @@ def plan_value(
 
 
 def _day_totals(meal_plan) -> Optional[dict]:
-    """Summed macros across every plate, and how many it could not see."""
+    """Summed macros across the session member's plates, and how many it
+    could not see. On a split meal only their dish counts; on any other meal
+    that is every plate."""
+    from models.household import session_member_share
+
     kcal = protein = 0.0
     counted = plates = 0
     days = 0
     for day in getattr(meal_plan, "day_plans", None) or []:
         days += 1
         for meal in getattr(day, "meals", None) or []:
-            for plate in getattr(meal, "plates", None) or []:
+            for plate in session_member_share(getattr(meal, "plates", None) or []):
                 if not getattr(plate, "recipe_id", ""):
                     continue
                 plates += 1

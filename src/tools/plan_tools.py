@@ -225,11 +225,15 @@ def _entry_title(entry: dict) -> str:
 
 
 def _plate_pairs(day) -> list[tuple[str, dict]]:
-    """Every plate of a day, for totalling. Sides count — a meal is its plates."""
+    """Every plate of a day the session member eats, for totalling. Sides
+    count — a meal is its plates. A split meal's other dish (`eaten_by`) is
+    someone else's, so it is not added to their day."""
+    from models.household import session_member_share
+
     return [
         (plate.title, plate.nutrition or {})
         for meal in day.meals
-        for plate in meal.plates
+        for plate in session_member_share(meal.plates)
     ]
 
 
@@ -242,9 +246,15 @@ def _meal_rows(day) -> list[dict]:
     titles still sees the whole meal, and `plates` carries the structure for
     one that does.
     """
+    from models.household import plate_eaten_by, session_member_share
+
     rows = []
     for meal in day.meals:
-        totals = _sum_nutrition([(p.title, p.nutrition or {}) for p in meal.plates])
+        # The session member's calories; every plate is still listed below,
+        # each with who it is for when the meal is split.
+        totals = _sum_nutrition([
+            (p.title, p.nutrition or {}) for p in session_member_share(meal.plates)
+        ])
         rows.append({
             "meal_type": str(getattr(meal, "meal_type", "")),
             "title": " + ".join(p.title for p in meal.plates if p.title),
@@ -253,6 +263,7 @@ def _meal_rows(day) -> list[dict]:
                     "title": p.title,
                     "role": str(getattr(p, "role", "") or ""),
                     "recipe_id": str(getattr(p, "recipe_id", "") or ""),
+                    **({"eaten_by": list(plate_eaten_by(p))} if plate_eaten_by(p) else {}),
                 }
                 for p in meal.plates
             ],
@@ -534,10 +545,14 @@ def summarize_day(session_id: str, day: int, plan_type: str = "") -> dict:
     examples=("how many calories is this plan?", "what are the macros for the week?"),
 )
 def plan_totals(session_id: str, plan_type: str = "daily") -> dict:
+    from models.household import plate_eaten_by, session_member_entries, session_member_share
+
     if plan_type == "weekly":
         _session_obj, plan = _weekly_plan(session_id)
         per_day = {}
-        for entry in plan.entries:
+        # The session member's plates: a split meal's other dish is someone
+        # else's dinner. Every row of an unsplit week counts, as before.
+        for entry in session_member_entries(plan.entries):
             per_day.setdefault(int(entry.get("day", 0)), []).append(
                 (_entry_title(entry), _entry_nutrition(entry))
             )
@@ -561,16 +576,21 @@ def plan_totals(session_id: str, plan_type: str = "daily") -> dict:
     pairs: list[tuple[str, dict]] = []
     for day in plan.day_plans:
         for meal in day.meals:
+            mine = session_member_share(meal.plates)
             for plate in meal.plates:
                 nutrition = plate.nutrition or {}
-                pairs.append((plate.title, nutrition))
-                meals.append({
+                if any(plate is m for m in mine):
+                    pairs.append((plate.title, nutrition))
+                row = {
                     "day": day.day,
                     "meal_type": getattr(meal, "meal_type", ""),
                     "title": plate.title,
                     "role": getattr(plate, "role", "") or "",
                     "nutrition": nutrition,
-                })
+                }
+                if plate_eaten_by(plate):
+                    row["eaten_by"] = list(plate_eaten_by(plate))
+                meals.append(row)
     result = {
         "plan_type": "daily",
         "plan_version": plan.version,

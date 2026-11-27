@@ -143,7 +143,39 @@ correctly after a process restart or on a different replica.
   |      |           pool coverage-first, pool size unchanged; grader query
   |      |           gains a "prefer using: ..." hint
   |      |
-  |      +--> any slot empty ? -> [] -> apology response, no plan
+  |      +--> any slot empty ? -> NoSharedDish (an EMPTY list, so every
+  |      |      caller still reads "no plan"; it carries the empty slots,
+  |      |      the rest of the pool and the fetch arguments)
+  |      |      |
+  |      |      +--> ChatService._split_day -> PlanningPipeline.split_day
+  |      |      |      (household only, HOUSEHOLD_SPLIT_SLOTS_PLAN.md trigger
+  |      |      |      A). The empty slots are fetched again per group of
+  |      |      |      diners (HouseholdContext.split_partitions, most
+  |      |      |      restrictive group moved first): the group's own diet and
+  |      |      |      dislikes, EVERY table allergen, any diet stated this
+  |      |      |      session, offset 0. First partition where every group has
+  |      |      |      a candidate wins. NOT graded (the grader ranks single-
+  |      |      |      recipe B x L x D combinations): each slot takes the
+  |      |      |      plate critic's order with the eaters' own diner_utility
+  |      |      |      deciding, no recipe twice. A split slot is one plate per
+  |      |      |      group, the session member's first, each with eaten_by.
+  |      |      |      -> MealPlan.from_days, reasoning "not ranked — no single
+  |      |      |      dish suited everyone at the table for dinner"
+  |      |      |
+  |      |      +--> a split day -> _generate_structured(prepared=day,
+  |      |      |      split=True, brief, pantry): enriched, chips, ledger,
+  |      |      |      verified per eater, repaired, stored and announced by
+  |      |      |      the structured path's own code. apply_split_notes adds
+  |      |      |      "just for …" chips and the relaxed "one dish for the
+  |      |      |      whole table" row; the reply gets action new_daily_plan,
+  |      |      |      meals, and split_meals ("dinner: Liza — …; …").
+  |      |      |
+  |      |      +--> no split (solo, allergy-only differences, a diner without
+  |      |             a member id, nothing feeds a group, split_day raised)
+  |      |             -> apology response, no plan, exactly as before
+  |      |
+  |      |      A plain [] (outage, grader and fallback both empty) never
+  |      |      reaches split_day.
   |      |
   |      +--> DocumentGrader.grade_daily_plans
   |             sample <= FOODCHAT_MAX_PLANS_TO_SCORE combos of B x L x D,
@@ -442,6 +474,29 @@ POST /sessions/{id}/score-plan                 chat message classified (or
   |      added to the IngredientBasket: the basket is the shopping list and
   |      a leftover buys nothing. That is the one place "eaten twice" and
   |      "bought once" have to be different numbers
+  |
+  |      SPLIT MEALS (household, HOUSEHOLD_SPLIT_SLOTS_PLAN.md trigger A).
+  |      Only when a slot's shared pool is EMPTY -- the case that used to
+  |      raise PlanGenerationError straight away. A slot the table can share
+  |      never reaches any of this. WeeklyPlanner._split_meal asks
+  |      RecipeActionSpace.split_options for two groups of diners
+  |      (HouseholdContext.split_partitions: diners grouped by diet tags +
+  |      dislikes, the most restrictive group moved to its own dish first,
+  |      at most 3 partitions). Each group's pool is fetched for that slot
+  |      only, under the group's own diet and dislikes, EVERY allergen at
+  |      the table (cross-contact) and any diet stated for this plan. The
+  |      first partition where both groups have a candidate wins; each
+  |      group's dish is picked greedily as usual, plus each eater's own
+  |      diner_utility, the calorie-budget term for the session member's
+  |      group only, and meat pruning only for a group that includes a
+  |      diner the limit belongs to (a vegetarian's diet-derived limit is
+  |      not the others' dinner). The meal is one action, two plates with
+  |      eaten_by, the session member's plate first; both recipes are barred
+  |      for the rest of the week (never a repeat or a leftover source).
+  |      Recorded as a split_slot selection event. No partition that feeds
+  |      both groups, a solo plan, a multi-plate plan, diners who differ
+  |      only in allergies, or a diner without a member id -> the slot
+  |      raises PlanGenerationError exactly as before
   +--> batch enrichment on the final 21 entries (nutrition, image, tags)
   |      + adapted-recipe overlay
   +--> build_day_summaries(entries) -> {day: "dinner with fish" headline}
@@ -467,6 +522,15 @@ POST /sessions/{id}/score-plan                 chat message classified (or
   |      annotate_shared_ingredients also APPENDS its sentence to
   |      explainability["reasoning"], because it runs after the prose is
   |      composed
+  |      A split meal (rows carrying eaten_by) is read off the ENTRIES, not
+  |      the events, so a reloaded or patched week explains it too: a
+  |      "just for audit-base" chip (kind "diner") first on each of its
+  |      plates, one `relaxed` ledger row "one dish for the whole table"
+  |      (key split_meals) naming each meal and who eats what -- it reaches
+  |      the reply as not honoured -- and a sentence in the week's
+  |      reasoning. Calories and per-day kcal count the session member's
+  |      plates only; a split plate counts toward the meat limit only if a
+  |      diner the limit belongs to eats it
   |      LLM-free: attaches per-entry recipe.match_reasons chips, builds
   |      the MEASURED constraint ledger (meat count / calorie target with
   |      status satisfied | relaxed | violated -- the calorie row is checked

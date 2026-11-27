@@ -299,7 +299,19 @@ class PlanningPipeline:
             logger.warning(
                 "No candidates for slot(s) %s even after relaxation", empty_slots
             )
-            return []
+            # Still an empty result — every caller reads "no plan" exactly as
+            # before — but one that remembers why, so a household can be
+            # offered a split day (`split_day`).
+            return NoSharedDish(
+                empty_slots=empty_slots,
+                candidates=candidates,
+                fetch={
+                    "cuisines": cuisines,
+                    "liked_ingredients": liked_ingredients,
+                    "max_minutes": max_minutes,
+                    "exclude_recipe_ids": hard_exclusions,
+                },
+            )
 
         # Reason about the picks BEFORE anything selects one.
         #
@@ -397,6 +409,74 @@ class PlanningPipeline:
             len(scored), scored[0].score if scored else "n/a",
         )
         return _with_note(scored, note)
+
+    def split_day(self, profile: dict, shortfall: "NoSharedDish") -> "MealPlan | None":
+        """A day where part of the table has its own dish, or None.
+
+        Only for what `generate` returned when a slot had NO candidate under
+        the table's combined restrictions (``shortfall``), which used to end
+        the turn with "I couldn't find enough recipes". So it can only turn a
+        missing plan into a plan; a day the table can share never comes here.
+        (`HOUSEHOLD_SPLIT_SLOTS_PLAN.md`, trigger A.)
+
+        The empty slots are fetched once per group of diners
+        (`HouseholdContext.split_partitions`, most restrictive group moved
+        first), under that group's own diet and dislikes, EVERY allergen at
+        the table, and any diet stated this session; the first partition
+        where every group has a candidate for every empty slot wins. Window
+        offset 0 and no "recently served" exclusion: this is the path of last
+        resort, and a narrow group's pool is small.
+
+        Not graded: the grader ranks breakfast × lunch × dinner combinations
+        of one recipe each, which a split meal is not. Each slot is filled the
+        way the grader-unavailable fallback fills it — the plate critic's
+        order (fit for the slot's share of the day) — with the eaters' own
+        `diner_utility` deciding between candidates, earlier first on a tie,
+        and no recipe twice. A split slot gets one plate per group, the
+        session member's first, each carrying `eaten_by`.
+
+        None for a solo session, a table that cannot be divided by diet or
+        dislikes, a diner without a member id, or when no partition feeds
+        every group.
+        """
+        from models.household import HouseholdContext
+
+        if not getattr(shortfall, "empty_slots", None):
+            return None
+        household = HouseholdContext.from_profile(profile)
+        if household is None:
+            return None
+        empty = tuple(shortfall.empty_slots)
+        fetch = dict(shortfall.fetch or {})
+        for groups in household.split_partitions():
+            pools = []
+            for group in groups:
+                group_profile = {
+                    **profile,
+                    "diet": list(group.diet),
+                    "food_dislikes": list(group.dislikes),
+                }
+                pool = _fetch_candidate_pool(
+                    profile=group_profile,
+                    cuisines=fetch.get("cuisines") or [],
+                    liked_ingredients=fetch.get("liked_ingredients") or [],
+                    max_minutes=fetch.get("max_minutes"),
+                    exclude_recipe_ids=list(fetch.get("exclude_recipe_ids") or []),
+                    limit_per_slot=CANDIDATE_LIMIT,
+                    slots=empty,
+                )
+                if not all(pool.get(slot) for slot in empty):
+                    break
+                pools.append((group, pool))
+            else:
+                logger.info(
+                    "No dish for everyone at %s — splitting: %s",
+                    ", ".join(empty),
+                    " | ".join(", ".join(g.names) for g, _p in pools),
+                )
+                return _assemble_split_day(profile, household, shortfall, pools)
+        logger.info("No partition of the table feeds %s — no split", ", ".join(empty))
+        return None
 
     def plan_structured(
         self,
@@ -808,6 +888,91 @@ class PlanningPipeline:
                 reasoning=reasoning + ".",
             )
         ]
+
+
+class NoSharedDish(list):
+    """`generate`'s empty result when some slot had no candidate at all.
+
+    It IS an empty list — falsy, so every caller that reads "no plans" keeps
+    reading exactly that — and it carries what a split day needs: which slots
+    were empty, the pool the other slots had (pinned anchors included), and
+    the fetch arguments the pool was built with.
+    """
+
+    def __init__(self, *, empty_slots, candidates: dict, fetch: dict):
+        super().__init__()
+        self.empty_slots = tuple(empty_slots)
+        self.candidates = dict(candidates or {})
+        self.fetch = dict(fetch or {})
+
+
+def _best_for(pool: list, eaters: list, tastes: dict, taken: set):
+    """The candidate the eaters like best, earliest on a tie; None if every
+    candidate is already on the day."""
+    from models.household import diner_utility
+
+    best, best_score = None, None
+    for candidate in pool:
+        if candidate.recipe_id in taken:
+            continue
+        score = sum(diner_utility(d, candidate, tastes.get(d.key)) for d in eaters)
+        if best_score is None or score > best_score:
+            best, best_score = candidate, score
+    return best
+
+
+def _assemble_split_day(profile: dict, household, shortfall: NoSharedDish, pools: list):
+    """The split day `PlanningPipeline.split_day` returns, or None if a slot
+    runs out of distinct recipes."""
+    from models.session import DayPlan, Meal, MealCourse
+
+    slots = [s for s in shortfall.candidates] or list(shortfall.empty_slots)
+    kcal_target = _day_kcal_target(profile)
+    variety = _variety_key(profile)
+    # Ranked with every slot of the day present, so each slot's share of the
+    # day is the share it has in a whole day, not of a one-slot pool.
+    shared, _findings = plate_critic.rank_pool(
+        {s: shortfall.candidates.get(s) or [] for s in slots},
+        kcal_target=kcal_target, variety_key=variety,
+    )
+    ranked_groups = []
+    for group, pool in pools:
+        ranked, _f = plate_critic.rank_pool(
+            {s: (pool.get(s) if s in shortfall.empty_slots else shared.get(s)) or []
+             for s in slots},
+            kcal_target=kcal_target, variety_key=variety,
+        )
+        ranked_groups.append((group, ranked))
+
+    tastes = household.tastes(profile)
+    everyone = list(household.diners)
+    taken: set = set()
+    meals = []
+    for slot in slots:
+        plates = []
+        if slot in shortfall.empty_slots:
+            for group, ranked in ranked_groups:
+                eaters = [d for d in everyone if d.member_id in group.members]
+                pick = _best_for(ranked.get(slot) or [], eaters, tastes, taken)
+                if pick is None:
+                    return None
+                taken.add(pick.recipe_id)
+                plate = MealCourse.from_candidate(pick)
+                plate.eaten_by = tuple(group.members)
+                plates.append(plate)
+        else:
+            pick = _best_for(shared.get(slot) or [], everyone, tastes, taken)
+            if pick is None:
+                return None
+            taken.add(pick.recipe_id)
+            plates.append(MealCourse.from_candidate(pick))
+        meals.append(Meal(meal_type=slot, plates=plates))
+
+    reasoning = (
+        "Assembled directly from your constraints (not ranked — no single dish "
+        f"suited everyone at the table for {', '.join(shortfall.empty_slots)})."
+    )
+    return MealPlan.from_days([DayPlan(day=1, meals=meals)], reasoning)
 
 
 def _fetch_candidate_pool(

@@ -72,6 +72,10 @@ class MealCourse:
     # cereals at each meal", "no dairy servings" — rather than only searched
     # for. See `CandidateRecipe.food_groups`.
     food_groups: tuple = ()
+    # Member ids of the diners who eat this plate. Empty: the whole table,
+    # which is every plate of every plan that does not split a meal. See
+    # `models.household` for the ordering contract that goes with it.
+    eaten_by: tuple = ()
 
     @classmethod
     def from_candidate(cls, candidate: CandidateRecipe) -> "MealCourse":
@@ -118,9 +122,24 @@ class Meal:
 
     @property
     def main(self) -> "MealCourse":
-        """The primary plate — the single course for a legacy meal."""
+        """The primary plate — the single course for a legacy meal.
+
+        In a meal whose plates are not all for everyone, the session member's
+        plates are listed first (`models.household`), so this is the session
+        member's main. That is the meaning every caller of it already assumed.
+        """
         mains = [p for p in self.plates if getattr(p, "role", "main") == "main"]
         return (mains or self.plates)[0]
+
+    def main_for(self, member_id: str) -> "MealCourse":
+        """The main this member eats; `main` when they eat none of them."""
+        from models.household import eats
+
+        mains = [
+            p for p in self.plates
+            if getattr(p, "role", "main") == "main" and eats(p, member_id)
+        ]
+        return mains[0] if mains else self.main
 
 
 @dataclass

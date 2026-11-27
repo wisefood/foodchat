@@ -266,6 +266,10 @@ class MemoryService:
             )
         if changed:
             profile[HOUSEHOLD_KEY] = household.snapshot()
+            # A new allergy, diet or dislike for this diner can block a like
+            # another diner holds; the table's likes are re-derived so it is
+            # set aside now rather than when the diners are next chosen.
+            household.refresh_merged_tastes(profile)
             self.session_service.persist_profile(session.session_id)
 
     @staticmethod
@@ -394,6 +398,12 @@ class MemoryService:
         # Keep the per-member record in step with the merged view: the memory
         # is the session member's, so it lands on the primary diner.
         household = HouseholdContext.from_profile(profile)
-        if household is not None and household.remember_for_primary(kind, value):
-            profile[HOUSEHOLD_KEY] = household.snapshot()
+        if household is not None:
+            if household.remember_for_primary(kind, value):
+                profile[HOUSEHOLD_KEY] = household.snapshot()
+            # The edits above are to the merged view directly, and the merged
+            # likes and dislikes are derived from every diner: "I like olives
+            # now" must not drop Anna's dislike, and a new like another diner
+            # cannot eat must be set aside like one known at the start.
+            household.refresh_merged_tastes(profile)
         self.session_service.persist_profile(session.session_id)

@@ -153,8 +153,10 @@ def repair(plan, brief, report, profile: dict, *, client=None) -> RepairOutcome:
             title=replacement.title,
             ingredients=replacement.ingredients,
             directions=replacement.directions,
-            # The plate keeps its place in the meal — a side stays a side.
+            # The plate keeps its place in the meal — a side stays a side,
+            # and a plate for some of the table stays theirs.
             role=getattr(plate, "role", "main"),
+            eaten_by=tuple(getattr(plate, "eaten_by", ()) or ()),
             match_reasons=[{
                 "kind": "profile",
                 "label": f"swapped — the first pick did not meet your {check_name}",

@@ -757,6 +757,10 @@ class EditService:
         # The plate keeps its place in the meal: a main stays a main, a side
         # stays a side, and the order the UI renders is untouched.
         replacement.role = getattr(old_course, "role", "main")
+        # And it stays the plate of the diners it was for. Dropping this would
+        # turn the session member's half of a split meal into a dish for the
+        # whole table, beside the other diners' own.
+        replacement.eaten_by = tuple(getattr(old_course, "eaten_by", ()) or ())
         if new_rich:
             replacement.nutrition = new_rich.nutrition_dict() or replacement.nutrition
             # `or` and not a plain assignment: enrichment that came back without

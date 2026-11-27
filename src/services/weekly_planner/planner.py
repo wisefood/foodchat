@@ -40,6 +40,11 @@ logger = logging.getLogger(__name__)
 # regardless of what was asked for.
 TOTAL_SLOTS = 21  # 7 days x 3 meals — the default shape
 
+# How much each eater's own utility counts when a split meal's dish is chosen
+# for a group. A full like credit (0.5) is then worth +1, the same as one
+# matched like in `build_preference_scorer`; a favourite (1.0) is worth +2.
+SPLIT_UTILITY_WEIGHT = 2.0
+
 
 class PlanGenerationError(RuntimeError):
     """A slot could not be filled and the plan cannot be completed.
@@ -772,26 +777,6 @@ class WeeklyPlanner:
                 candidates = self.env.action_space.get_candidate_actions(
                     state["meal_type"], state
                 )
-                if not candidates:
-                    # No recipes for this course — fail loudly rather than
-                    # produce a plan with holes. Typed so the service can turn
-                    # it into a sentence instead of a 500. (Constraint
-                    # relaxation is a planned improvement.)
-                    raise PlanGenerationError(state["meal_type"], state["day"])
-                # Hard constraints prune the pool BEFORE the pick (M6):
-                # e.g. meat candidates leave once the weekly limit is spent.
-                # Prunes/relaxations are recorded on env.selection_events at
-                # decision time (M7 explainability).
-                candidates = apply_hard_constraints(
-                    candidates, self.env.tracker,
-                    events=self.env.selection_events,
-                    slot={"day": state["day"], "meal_type": state["meal_type"]},
-                )
-
-                # Preference score + soft constraint score (calorie budget)
-                # rank the pool; random tiebreak among equals keeps variety.
-                # Without a scorer and without nutrition data every score is
-                # 0.0 and selection stays uniformly random, as before.
                 # Meals left, not rows left. `env.plan` holds one row per
                 # PLATE now, so `len(plan)` counts a two-plate dinner twice and
                 # the remaining-budget divisor would run to zero and then
@@ -800,17 +785,44 @@ class WeeklyPlanner:
                     getattr(self.env, "total_slots", TOTAL_SLOTS)
                     - getattr(self.env, "slots_filled", len(self.env.plan))
                 )
-                scored = [
-                    (
-                        score_candidate(c)
-                        + constraint_score(c, self.env.tracker, slots_remaining),
-                        c,
+                if not candidates:
+                    # No recipe suits everyone at the table. A household may
+                    # still be served: part of the table gets a second dish
+                    # (`_split_meal`). Otherwise fail loudly rather than
+                    # produce a plan with holes — typed so the service can
+                    # turn it into a sentence instead of a 500.
+                    chosen_recipe = self._split_meal(
+                        state, score_candidate, slots_remaining,
                     )
-                    for c in candidates
-                ]
-                best_score = max(s for s, _ in scored)
-                top = [c for s, c in scored if s == best_score]
-                chosen_recipe = random.choice(top)
+                    if chosen_recipe is None:
+                        raise PlanGenerationError(state["meal_type"], state["day"])
+                else:
+                    # Hard constraints prune the pool BEFORE the pick (M6):
+                    # e.g. meat candidates leave once the weekly limit is
+                    # spent. Prunes/relaxations are recorded on
+                    # env.selection_events at decision time (M7).
+                    candidates = apply_hard_constraints(
+                        candidates, self.env.tracker,
+                        events=self.env.selection_events,
+                        slot={"day": state["day"], "meal_type": state["meal_type"]},
+                    )
+
+                    # Preference score + soft constraint score (calorie
+                    # budget) rank the pool; random tiebreak among equals
+                    # keeps variety. Without a scorer and without nutrition
+                    # data every score is 0.0 and selection stays uniformly
+                    # random, as before.
+                    scored = [
+                        (
+                            score_candidate(c)
+                            + constraint_score(c, self.env.tracker, slots_remaining),
+                            c,
+                        )
+                        for c in candidates
+                    ]
+                    best_score = max(s for s, _ in scored)
+                    top = [c for s, c in scored if s == best_score]
+                    chosen_recipe = random.choice(top)
 
             # Variety and food waste are about everything on the table, so a
             # composed meal contributes every plate's title and every plate's
@@ -844,3 +856,94 @@ class WeeklyPlanner:
             state, reward, done, info = self.env.step(chosen_recipe)
 
         return self.env.plan
+
+    def _split_meal(
+        self,
+        state: Dict[str, Any],
+        score_candidate: Callable[[Dict[str, Any]], float],
+        slots_remaining: int,
+    ) -> Optional[Dict[str, Any]]:
+        """A meal of two dishes for a slot no single dish can serve, or None.
+
+        Reached only where the loop used to raise `PlanGenerationError`, so a
+        plan that could be built before is built exactly as before
+        (`HOUSEHOLD_SPLIT_SLOTS_PLAN.md`, trigger A). The action space says
+        which two groups of diners could each be served (`split_options`);
+        each group's dish is then chosen the way any slot is chosen — greedy,
+        random among equals — with three differences:
+
+        * each eater's own utility (`diner_utility`, from their own record)
+          is added to the table's preference score, so the dish suits the
+          people who will eat it rather than the merged profile;
+        * only the session member's group pays the calorie-budget term,
+          because the budget is theirs and the tracker counts their plate;
+        * the meat limit prunes only a group that includes a diner it belongs
+          to (`meat_limit_holders`): the vegetarian's limit is not the
+          others' dinner.
+
+        The two dishes are never the same recipe. An action space that
+        predates splitting (every test fake) has no `split_options`, and the
+        slot fails as it always did.
+        """
+        from models.household import HouseholdContext, diner_utility, meat_limit_holders
+
+        options = getattr(self.env.action_space, "split_options", None)
+        if not callable(options):
+            return None
+        groups = options(state["meal_type"], state)
+        if not groups:
+            return None
+
+        profile = getattr(self.env, "user_profile", None) or {}
+        household = HouseholdContext.from_profile(profile)
+        tastes = household.tastes(profile) if household is not None else {}
+        tracker = self.env.tracker
+        holders = meat_limit_holders(
+            profile, tracker.targets, getattr(self.env, "stated_diet", ()),
+        )
+        slot = {"day": state["day"], "meal_type": state["meal_type"]}
+
+        picks = []
+        taken: set = set()
+        for group, pool in groups:
+            pool = [c for c in pool if str(c.get("recipe_id")) not in taken]
+            if not pool:
+                return None
+            if set(group.members) & holders:
+                pool = apply_hard_constraints(
+                    pool, tracker, events=self.env.selection_events, slot=slot,
+                )
+            eaters = [
+                d for d in (household.diner(m) for m in group.members)
+                if d is not None
+            ] if household is not None else []
+
+            def total(candidate: Dict[str, Any]) -> float:
+                score = score_candidate(candidate) + SPLIT_UTILITY_WEIGHT * sum(
+                    diner_utility(d, candidate, tastes.get(d.key)) for d in eaters
+                )
+                if group.session_member:
+                    score += constraint_score(candidate, tracker, slots_remaining)
+                return score
+
+            scored = [(total(c), c) for c in pool]
+            best = max(s for s, _ in scored)
+            pick = random.choice([c for s, c in scored if s == best])
+            taken.add(str(pick.get("recipe_id")))
+            picks.append((group, pick))
+
+        action = self.env.action_space.split_action(picks)
+        self.env.selection_events.append({
+            "type": "split_slot",
+            "reason": "no_shared_dish",
+            **slot,
+            "groups": action["split"],
+        })
+        logger.info(
+            "Day %d %s split: %s",
+            state["day"], state["meal_type"],
+            "; ".join(
+                f"{', '.join(g['names'])}: {g['recipe_title']}" for g in action["split"]
+            ),
+        )
+        return action

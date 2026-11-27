@@ -172,6 +172,7 @@ _TEXT = {
     "reason.diner_favorite": {"hu": "{names} kedvence", "sl": "priljubljeno pri: {names}", "el": "αγαπημένο για: {names}"},
     "reason.diner_likes": {"hu": "{names} szereti: {like}", "sl": "po okusu: {names} ({like})", "el": "αρέσει σε: {names} ({like})"},
     "reason.you_like": {"hu": "szereted: {like}", "sl": "tebi všeč: {like}", "el": "σου αρέσει: {like}"},
+    "reason.split_for": {"hu": "csak neki: {names}", "sl": "samo za: {names}", "el": "μόνο για: {names}"},
     "reason.pantry": {
         "hu": "felhasználja: {items} — kevesebb pazarlás",
         "sl": "porabi: {items} — manj zavržene hrane",

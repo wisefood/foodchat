@@ -1131,6 +1131,9 @@ def _serialize_course(course: MealCourse) -> dict:
     # groups it had is a round trip for data the card already gave us.
     if getattr(course, "food_groups", ()):
         payload["food_groups"] = list(course.food_groups)
+    # Additive, and only for a plate that is not the whole table's.
+    if getattr(course, "eaten_by", ()):
+        payload["eaten_by"] = list(course.eaten_by)
     return payload
 
 
@@ -1199,6 +1202,7 @@ def _deserialize_meal_plan(plan_id: str, payload: dict) -> MealPlan:
             match_reasons=d.get("match_reasons", []) or [],
             role=d.get("role", "main"),
             food_groups=tuple(d.get("food_groups") or ()),
+            eaten_by=tuple(str(m) for m in (d.get("eaten_by") or ())),
         )
 
     days = None

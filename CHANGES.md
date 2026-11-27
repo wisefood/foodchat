@@ -2,6 +2,228 @@
 
 ---
 
+# Household split meals, daily plans: part of the table gets its own dish
+
+> **Date:** 2026-11-27
+> **Branch:** main
+> No API change beyond phase 1's `eaten_by`. Behaviour changes in ONE case
+> only: a daily plan (the default three-meal path) for several diners where a
+> slot has no recipe the whole table can eat. That used to answer "I couldn't
+> find enough recipes…"; it is now a day with two dishes in that slot. Every
+> day that could be planned before is planned exactly as before.
+
+The daily counterpart of the weekly change below (trigger A). Same example:
+Liza dislikes lentils, chickpeas and tofu, audit-base is vegetarian, and every
+vegetarian dinner has one of the three; dinner becomes lamb roast for Liza and
+lentil dal for John, Miranda and audit-base, breakfast and lunch shared.
+
+| What | Detail |
+|---|---|
+| `services/planning_pipeline.py` → `NoSharedDish` (new), `generate` | When a slot has no candidate, `generate` returns `NoSharedDish`: an empty `list` subclass (falsy, `== []`), so every caller still reads "no plan", carrying `empty_slots`, the rest of the pool (pinned anchors included) and the fetch arguments. Any other empty result is a plain `[]` as before. |
+| `services/planning_pipeline.py` → `PlanningPipeline.split_day`, `_assemble_split_day`, `_best_for` (new) | Re-fetches only the empty slots, once per group (`split_partitions`), under the group's diet and dislikes, every table allergen, any stated diet, offset 0, the turn's hard exclusions. First partition feeding every group wins. Not graded (the grader ranks single-recipe combinations): every slot takes the plate critic's order, ranked as a whole day so slot shares are right, with the eaters' summed `diner_utility` deciding and earlier winning ties; no recipe twice. Split slot: one plate per group, session member's first, `eaten_by` set. Returns a one-day `MealPlan.from_days` whose reasoning says it was not ranked and why. |
+| `services/chat_service.py` → `_split_day` (new), `_generate_and_store`, `_generate_structured` | On an empty result `_generate_and_store` asks `_split_day`, which only acts on `NoSharedDish`, tolerates a pipeline without `split_day`, and turns any exception into None (the old apology). A split day goes through `_generate_structured(prepared=…, split=True, brief=…, pantry=…)`: the structured path's own enrichment, chips, overlay, pantry, metrics, verification, repair, storage (fresh or refined lineage) and reply. New keyword-only parameters with defaults; the structured path's own calls are unchanged. With `split`, the reply facts are a daily plan's (`action` `new_daily_plan` / `refined_daily_plan`, `meals`) plus `split_meals`, and the fallback text says which meal was split and who eats what. `apply_split_notes` runs after repair on every structured plan, a no-op without marked plates. |
+| `services/transparency.py` → `SPLIT_LEDGER_KEY`, `diner_names`, `split_chip`, `split_ledger_row`, `apply_split_notes` (new); `_day_totals` | Chip and ledger wording in one place for daily and weekly. `apply_split_notes` puts "just for …" first on each marked plate, appends (or replaces) the one `relaxed` row, returns one sentence per split meal; idempotent. `_day_totals` (the reply's calorie facts) counts the session member's plates. |
+| `services/weekly_planner/explainability.py` | Uses the shared helpers; output unchanged (the weekly tests assert it). |
+| `services/plan_verifier.py` → `_check_kcal`, `_heaviest_plate` | Count the session member's plates per meal (`session_member_share`); identical for unsplit meals. |
+| `services/guideline_coverage.py` → `_plates` | The session member's plates: guidelines are resolved for them. |
+| `services/plan_quality.py` → `scored_from_plan` | Two mains in one meal no longer overwrite each other (`dinner (main) #1`); an unsplit meal is named as before. |
+| `tools/plan_tools.py` → `_plate_pairs`, `_meal_rows`, `plan_totals` | Totals are the session member's; every plate is still listed, with `eaten_by` when set. Also fixes the weekly `plan_totals`, which counted both plates of a split meal since the weekly change. |
+| `CHAT_ENDPOINT_PIPELINE.md` | Section 4: the split day. |
+
+Not done here: structured daily plans (a non-default shape: extra meals,
+several days, a side with dinner) are not split — `plan_structured` still
+returns None for an empty plate. The reply writer is told `split_meals`, but
+its prompt has no instruction about it; the ledger row and the fallback text
+carry it either way. The UI renders `eaten_by` only once the gateway and UI
+repos do.
+
+## Verification
+
+New `tests/test_household_split_day.py` (40 tests), with the real pipeline
+and chat service against a fake RecipeWrangler: `NoSharedDish` is an empty
+list, names the slot, is not returned for an outage or a shareable day. The
+split day: shape, who eats what and in which order, Liza's like deciding, the
+milk allergy, no duplicates, the per-group fetches (slots, allergens, offset,
+diets), a stated diet on every group, not graded and said so, a pinned slot.
+No split: solo, allergy-only, unfeedable, not a `NoSharedDish`, a group with
+nothing distinct left. Every daily sum: verifier calories and heaviest plate,
+the reply's day totals, guideline coverage, quality slots, plan tools daily
+and weekly. The explanation: chips, row, sentences, idempotence, an unsplit
+day untouched. Whole turn: planned without grading, reply facts and
+fallback, verified per eater, chips, reload and API, refinement lineage. And
+unchanged: a shareable day never calls `split_day` and is the classic
+three-course plan; solo, unfeedable, a raising split and an old pipeline all
+give the exact old apology. Full suite: 2981 passed, 1 skipped.
+
+---
+
+# Household split meals: when no recipe suits everyone, part of the table gets its own dish
+
+> **Date:** 2026-11-27
+> **Branch:** main
+> No API change beyond phase 1's `eaten_by`. Behaviour changes in ONE case
+> only: a weekly plan for several diners where some slot has no recipe the
+> whole table can eat. That used to end the turn with "I couldn't build the
+> full week…"; it is now planned with two dishes in that slot. Every week
+> that could be built before is built exactly as before.
+
+Phases 2 and 4 (the in-repo parts) of `HOUSEHOLD_SPLIT_SLOTS_PLAN.md`,
+trigger A only. Trigger B (splitting even when a shared dish exists, because
+it costs someone too much) is deliberately not built: it would change plans
+that work today. Weekly path only; see "Not done here".
+
+Example from the household study: Liza dislikes lentils, chickpeas and tofu,
+audit-base is vegetarian, and every vegetarian dinner in the pool has one of
+the three. Before: no week. After: each dinner is a lamb dish for Liza and a
+lentil dal for John, Miranda and audit-base, neither with milk (Miranda).
+
+| What | Detail |
+|---|---|
+| `models/household.py` → `DinerGroup`, `HouseholdContext.split_partitions`, `meat_limit_holders`, `MAX_SPLIT_PARTITIONS`, `MEAT_FREE_DIETS` (new) | Diners grouped by normalised diet tags + dislikes; allergies excluded, since they apply to every dish anyway. Each partition moves one group to its own dish, most restrictive first, at most 3, session member's group first. None for a solo table, a table that differs only in allergies, or any diner without a member id (a plate's eaters are recorded and verified by id). `meat_limit_holders`: a diet-derived "no meat" limit belongs to the vegetarian/vegan diners; a member-set or default limit to everyone; a member-set limit wins over the diet's (the ledger's own reading). |
+| `weekly_planner/action_adapter.py` → `split_options`, `_group_pool`, `split_action`, `_slot_name` (new); `_group_pools` cache | Asked only when a slot's shared pool is empty. Each group's pool is fetched for that slot only, under the group's diet and dislikes, every table allergen and any diet stated for the plan, excluding barred and committed recipes; cached per (day, slot, restrictions). First partition where both groups have a candidate wins. `None` for a multi-plate plan (not built). A failed attempt is recorded as `split_not_possible`. The split action follows `_as_action`: top-level fields and `nutrition` are the session member's plate, `meal_ingredients` all plates, each plate `eaten_by`. |
+| `weekly_planner/planner.py` → `_split_meal` (new), `SPLIT_UTILITY_WEIGHT` = 2.0, `generate_full_plan` | Called where the loop raised `PlanGenerationError`; raises as before when it returns None. Each group's dish: greedy as usual, plus `2.0 × Σ diner_utility` of its eaters, the calorie-budget term for the session member's group only, meat pruning only for a group with a limit holder; the two dishes are never the same recipe. Records a `split_slot` event. The shared-pool code path is unchanged apart from computing `slots_remaining` before the branch. |
+| `weekly_planner/environment.py` → `step`, `_is_split`, `_meat_view` (new) | A split meal's recipes go through `mark_selected` ("no way back"), so they are never a repeat or a leftover source. The meat count sees only the plates the limit holders eat, each plate judged by its own tags. Unsplit meals take the old path unchanged. |
+| `weekly_planner/explainability.py` → `split_facts`, `attach_split_reasons`, `_split_row`, `SPLIT_KEY` (new), `build_weekly_explainability` | Read off the entries, so reloaded and patched weeks explain it too. "just for audit-base" chip (kind `diner`) first on each split plate; one `relaxed` ledger row "one dish for the whole table" (key `split_meals`), which reaches the reply as not honoured; one sentence in the reasoning. The meat count skips split plates no limit holder eats; it is unchanged for any week with no split. |
+| `texts.py` | `reason.split_for` in hu / sl / el (needs a native speaker's read, like the rest). |
+| `CHAT_ENDPOINT_PIPELINE.md` | Weekly branch: the split step and its explanation. |
+
+Not done here:
+
+* **Daily plans.** The default daily path grades breakfast × lunch × dinner
+  combinations of single recipes with an LLM and builds a three-course
+  `MealPlan`. A split there touches the grader, `chat_service`'s plan build
+  and the reply, so it is a change of its own (plan phase 5). A daily plan
+  with an empty slot still returns "I couldn't find enough recipes…".
+* **Multi-plate weeks** (a dinner with a side) are not split.
+* **Trigger B** and the `split_meals` setting: not built, by decision (above).
+* **Liked-food row.** The ledger's "liking for lamb (set aside for
+  audit-base's diet)" row is computed from the profile before planning, and
+  still reads that way on a week where a split did serve Liza lamb.
+* **UI.** The gateway and UI repos do not render `eaten_by` or the chip yet
+  (phase 4, outside this repo). Until they do, a split dinner shows as two
+  dinner cards, each carrying its "just for …" chip.
+
+## Verification
+
+New `tests/test_household_split_meals.py` (49 tests), with the real action
+space, planner and environment against a fake RecipeWrangler that honours
+diet, dislikes and allergens: the week is planned; who eats what and in which
+order; shared meals untouched; no recipe twice; the milk allergy keeps a
+buttery vegetarian dish out whoever would eat it; each group fetched under
+its own rules and every allergen, once per day; the event. Calories are the
+session member's; the vegetarian's limit ignores the others' lamb; a
+member-set limit counts every plate. Ledger row, reply facts, chips (and in
+Slovenian), meat rows, reasoning, metrics, reload without events; the
+verifier passes the week; the API keeps `eaten_by`. Partitions: order,
+session member first, unions, two kinds, allergy-only, non-filtering
+labels, solo, missing member id, limit. The pick: the eaters' own likes
+decide, never the same recipe, only the session member's group pays the
+calorie budget, the action's shape. Nothing else changes: a shareable slot
+never calls `split_options`; the same seed gives the same week with or
+without the split path; solo, allergy-only, unfeedable and multi-plate
+tables, and an action space without splitting, all still fail as before
+with no extra fetch; a split dinner is never a leftover; an unsplit week's
+explanation has no trace of it. Whole turn through `WeeklyPlanService`:
+planned, stored, verified per eater, the reply's facts, a reload, the API,
+and the two unchanged outcomes. Full suite: 2941 passed, 1 skipped.
+
+---
+
+# Household split slots, phase 1: a plate can be for some of the table
+
+> **Date:** 2026-11-27
+> **Branch:** main
+> Additive API: `MealCourseResponse.eaten_by` and
+> `WeeklyMealPlanEntryResponse.eaten_by` (member ids, `[]` = the whole table).
+> Stored plates and weekly entry rows gain `eaten_by` only when it is set. No
+> plan changes: nothing produces a split meal yet (phase 2).
+
+Phase 1 of `HOUSEHOLD_SPLIT_SLOTS_PLAN.md`. Every reader of a plan assumed
+each plate was for everyone. A split meal (a lamb roast for three diners, a
+dal for the vegetarian) would have been reported as a diet violation, counted
+twice against the session member's calories, and reached the UI as two
+dinners for everyone. This change makes every reader handle it before
+anything produces one.
+
+**The contract.** `eaten_by` empty means the whole table, so every existing
+plan keeps its meaning. In a meal with marked plates, the session member's
+plates come first. That keeps all 10 "first main" readers correct unchanged
+(`Meal.main`, `MealPlan.from_days`, `adapted_recipes`, the edit service's slot
+lookup, the pipeline's anchor swap, `_as_action`).
+
+| What | Detail |
+|---|---|
+| `models/household.py` → `plate_eaten_by`, `eats`, `session_member_share`, `session_member_entries`, `session_member_id`, `HouseholdContext.eaters` (new) | Reading `eaten_by` from a `MealCourse`, plate dict or weekly row; the plates of one meal the session member eats (by id, or by the ordering contract without one); the same over flat weekly rows grouped by `(day, meal_idx)`. |
+| `models/session.py` → `MealCourse.eaten_by`, `Meal.main_for` (new) | `eaten_by: tuple = ()`. `main_for(member_id)` is the main a given diner eats; `main` documents that it is the session member's. |
+| `services/session_service.py` → `_serialize_course`, `_deserialize_meal_plan` | Round-trips `eaten_by`; written only when non-empty, so an unsplit plate serializes byte-identically. |
+| `routers/foodchat_router.py` → `MealCourseResponse`, `WeeklyMealPlanEntryResponse` | `eaten_by: List[str] = []`. Ids, not names: the UI already holds the household. Without the weekly field pydantic's `extra='ignore'` would drop it. |
+| `services/weekly_planner/environment.py` → `_entries_for`, `_session_member_nutrition` (new), `step` | A plate's `eaten_by` goes on its entry row beside `role`, not inside `recipe`; unsplit rows are unchanged. The calorie tracker is charged the session member's plates of a split meal, not the action's all-plate total. Meat is still read from every plate: a meal counts as meat if anyone is served meat. |
+| `services/weekly_planner/explainability.py` → `nutrition_metrics`, `day_breakdown`, `build_weekly_explainability` | Weekly totals and per-day kcal count the session member's rows only (`session_member_entries`). New optional `member_id` argument; the plan scorer's calls are unchanged. |
+| `models/plan_brief.py` → `diner_rules`, `_diner_rules` (new), `to_requested` | For a table of several, each diner's own normalised diet tags and dislikes by member id; a diet stated in chat joins the session member's rule only. `to_requested` adds `diners` only when non-empty, so a solo dict is unchanged. |
+| `services/plan_verifier.py` → `_rule_for` (new), `_check_diet`, `_check_dislikes` | A marked plate is checked against the union of its eaters' diet and dislikes; an unmarked plate against the table's, as before; a plate naming an eater the brief does not know gets the table's (stricter) rules. Plates whose eaters follow no diet leave the diet check's counts. Allergens are unchanged and stay table-wide: cross-contact. |
+| `services/plan_repair.py`, `services/edit_service.py` (slot swap), `services/weekly_plan_service.py` → `_as_meal_plan` | A rebuilt plate keeps `eaten_by` the way it keeps `role`; the weekly-to-plan adapter carries it to the verifier. |
+| `studies/household/analyze.py` → `dishes_of`, `_dish`, `judge` | A member is judged only on the dishes served to them. Older runs carry no `eaten_by` and are judged as before. |
+
+Not done here: the weekly "no meat" row derived from a vegetarian diet still
+counts every plate, so a split serving meat to the others would read as that
+diet broken. It moves to phase 2, where the producer exists: the meat limit a
+diet implies applies to the plates its holders eat. The UI does not render
+`eaten_by` yet (phase 4).
+
+## Verification
+
+New `tests/test_household_plates.py` (34 tests): reading `eaten_by` in every
+shape; the session member's share by id, by contract and over weekly rows;
+`main` / `main_for`; storage round-trip and the unchanged unsplit payload;
+both responses; the weekly adapter; the tracker charge, entry rows and weekly
+totals for split and unsplit meals; the verifier's per-eater diet and
+dislikes, unknown eaters, table-wide allergens, and a repaired plate keeping
+its eaters; the brief's per-diner rules, stated diet, and solo dict. Full
+suite: 2892 passed, 1 skipped.
+
+---
+
+# Household split slots, phase 0: how good a dish is for one diner
+
+> **Date:** 2026-11-27
+> **Branch:** main
+> No API change. No plan changes for a solo session. Group sessions change in
+> one way: a memory accepted mid-session now re-derives the table's likes and
+> dislikes (see the `memory_service` row).
+
+Phase 0 of `HOUSEHOLD_SPLIT_SLOTS_PLAN.md`. Satisfy-all reads one merged
+profile, which says whether a dish is safe for the table and nothing about
+whether it is good for any one diner. Split slots, and any fairness strategy
+after them, need that answer. Nothing in the planners reads these functions
+yet.
+
+| What | Detail |
+|---|---|
+| `models/household.py` → `diner_utility` (new) | `favourite (+1.0) + liked ingredients (up to +0.5) − downvoted (1.0)`, from the diner's own record, so a like the table set aside still counts for its owner. Like credit saturates at `LIKES_FOR_FULL_CREDIT` = 2 matches (fewer if the diner lists fewer), so a long like list does not capture the plan. Reads title plus ingredients from a weekly action dict (including `meal_ingredients`), a `CandidateRecipe` or a `MealCourse`. Taste only: it assumes the dish passed the diner's hard filters. |
+| `models/household.py` → `sacrifice` (new) | Best dish in the diner's alternatives minus the shared dish, floored at 0; an empty pool costs 0. |
+| `models/household.py` → `DinerTaste`, `HouseholdContext.tastes` (new) | Each diner's favourites (session member from `favorite_recipe_ids`, so a declined offer carries no weight; others from `household_favorites` by name) and downvotes (from a `{member_id: ids}` map), keyed by `DinerProfile.key` (member id, or lowercased name). |
+| `models/household.py` → `Subgroup`, `HouseholdContext.candidate_subgroups` (new) | Diners who could be served a separate dish: for each like set aside by another diner's diet or dislike, the diners who can eat it. Likes needing the same subgroup are pooled; ordered by likes recovered; at most 2. An allergy never yields a subgroup (cross-contact). A liker whose own profile rules the like out yields none. |
+| `models/household.py` → `table_likes` (new), `refresh_merged_tastes` (new) | `table_likes` is the like/conflict computation moved out of `_satisfy_all` unchanged. `refresh_merged_tastes` recomputes the merged `food_likes` and `like_conflicts` from the diners, and puts back any merged dislike a diner still holds. Group sessions only. |
+| `services/memory_service.py` → `_apply_to_session_profile`, `_apply_to_other_diners` | Call `refresh_merged_tastes` after a change. Fixes three cases: an allergy learned about another diner now sets aside a like it blocks; a like the session member accepts beside a diner who cannot eat it is set aside instead of joining the table's likes; "I like olives now" no longer removes olives from the table's exclusions while another diner dislikes them. Closes the "`like_conflicts` is computed when the diners are set" item from 2026-11-12. |
+| `services/feedback_service.py` → `downvotes_by_diner` (new) | `{member_id: downvoted ids}` per diner. `household_signals` merges them, which is right for exclusion and loses whose vote it was. |
+| `services/transparency.py` → `mentions_like` (new) | The like matcher from `match_reasons` (word boundaries, singular/plural, plant-dairy mask), now a function shared with `diner_utility`. Chips are unchanged. |
+
+Not done here: no planner reads `diner_utility` or `candidate_subgroups`
+(phases 2–3), and `downvotes_by_diner` repeats the per-diner lookups
+`household_signals` already makes. A caller needing both should share them
+when the planner starts using utility.
+
+## Verification
+
+New `tests/test_household_utility.py` (40 tests): utility arithmetic,
+saturation, the shared matcher (coconut milk, graham flour, plurals, titles),
+every candidate shape, set-aside likes still counting for their owner,
+sacrifice, per-diner favourites/downvotes, subgroups (study household,
+allergy, dislike, pooling, order, own-profile conflict, none), and the three
+mid-session refresh cases plus solo. Full suite: 2858 passed, 1 skipped.
+
+---
+
 # Clarification: what the conversation already said counts as an answer
 
 > **Date:** 2026-11-16

@@ -69,6 +69,30 @@ def household_signals(feedback_service, member_id: str, profile: dict) -> Feedba
     return FeedbackSignals(downvoted_recipe_ids=downvoted, history_text="\n".join(lines))
 
 
+def downvotes_by_diner(feedback_service, profile: dict) -> dict[str, list[str]]:
+    """``{member_id: downvoted recipe ids}`` for every diner at the table.
+
+    `household_signals` merges these into one list, which is right for
+    exclusion (a recipe anyone voted down stays out) and useless for per-diner
+    utility, which has to know whose vote it was. A diner stored without a
+    member id has no feedback to look up and is left out. A solo session gets
+    the session member's own votes, under their id. Each lookup is
+    best-effort, like `get_signals` itself.
+    """
+    from models.household import HouseholdContext
+
+    household = HouseholdContext.from_profile(profile)
+    if household is None:
+        return {}
+    out: dict[str, list[str]] = {}
+    for diner in household.diners:
+        if not diner.member_id or diner.member_id in out:
+            continue
+        signals = feedback_service.get_signals(diner.member_id)
+        out[diner.member_id] = [str(r) for r in (signals.downvoted_recipe_ids or [])]
+    return out
+
+
 class FeedbackService:
     """Aggregates a member's message feedback into recommendation signals."""
 

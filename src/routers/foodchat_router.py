@@ -126,6 +126,9 @@ class MealCourseResponse(BaseModel):
     image_url: Optional[str] = None
     match_reasons: List[MatchReasonResponse] = []
     role: str = "main"                    # main | side | dessert | drink
+    # Member ids of the diners this plate is for; [] = the whole table. The UI
+    # already holds the household, so it maps ids to names itself.
+    eaten_by: List[str] = []
 
     @classmethod
     def from_meal_course(cls, course: MealCourse) -> "MealCourseResponse":
@@ -138,6 +141,7 @@ class MealCourseResponse(BaseModel):
             image_url=course.image_url,
             match_reasons=[MatchReasonResponse(**r) for r in (course.match_reasons or [])],
             role=getattr(course, "role", "main"),
+            eaten_by=list(getattr(course, "eaten_by", ()) or ()),
         )
 
 
@@ -232,6 +236,10 @@ class WeeklyMealPlanEntryResponse(BaseModel):
     # "main" for every plan made before meals could have plates, which is what
     # a single-dish entry is.
     role: str = "main"
+    # Member ids of the diners this plate is for; [] = the whole table. Without
+    # the field, pydantic's extra='ignore' would drop it here and a split meal
+    # would reach the UI as two dinners for everyone.
+    eaten_by: List[str] = []
 
 
 class WeeklyMealPlanResponse(BaseModel):

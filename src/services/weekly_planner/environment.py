@@ -1,5 +1,8 @@
 import logging
 from typing import Dict, Any, List, Tuple, Optional
+from models.household import (
+    meat_limit_holders, plate_eaten_by, session_member_id, session_member_share,
+)
 from models.session import MealCourse
 from .state_tracking import WeeklyNutritionalTracker
 from .action_adapter import RecipeActionSpace
@@ -42,6 +45,9 @@ class WeeklyMealPlanEnv:
         self.preferences = user_profile.get("preferences", [])
         self.user_query = user_query
         self.stated_diet = list(stated_diet or [])
+        # Whose calories the tracker counts when a meal is split; "" falls
+        # back to the plate-ordering contract (`models.household`).
+        self.session_member_id = session_member_id(user_profile)
 
         # The shape being planned.
         #
@@ -168,16 +174,100 @@ class WeeklyMealPlanEnv:
 
         rows = []
         for index, plate in enumerate(plates):
-            recipe = {k: v for k, v in plate.items() if k != "role"}
+            recipe = {k: v for k, v in plate.items() if k not in ("role", "eaten_by")}
             if chosen_recipe.get("pinned"):
                 recipe["pinned"] = True
-            rows.append({
+            row = {
                 **base,
                 "role": plate.get("role") or "main",
                 "recipe": recipe,
                 "reward": reward if index == 0 else 0.0,
-            })
+            }
+            # Who the plate is for sits on the ROW, beside `role`: both say
+            # which plate of the meal this is, and neither belongs to the
+            # recipe. Written only when set, so an unsplit meal's rows are
+            # unchanged.
+            eaten_by = plate_eaten_by(plate)
+            if eaten_by:
+                row["eaten_by"] = list(eaten_by)
+            rows.append(row)
         return rows
+
+    @staticmethod
+    def _is_split(chosen_recipe: Dict[str, Any]) -> bool:
+        """Whether some plate of this meal is not for the whole table."""
+        return any(plate_eaten_by(p) for p in (chosen_recipe.get("plates") or []))
+
+    def _meat_view(self, chosen_recipe: Dict[str, Any]) -> tuple:
+        """What the meat limit sees of a split meal: ``(meal, tags)``.
+
+        The limit is counted on the plates of the diners it belongs to
+        (`meat_limit_holders`). For a limit a vegetarian diet implies, that is
+        the vegetarian's plate, so the others' lamb is not a meat meal in
+        their week; for any other limit it is every plate, as for an unsplit
+        meal. Each plate is judged with its own tags, so one plate's
+        "vegetarian" tag cannot clear another plate's meat. If any counted
+        plate is meat, that plate is what the tracker is shown.
+        """
+        from .day_summary import is_meat_meal
+
+        holders = meat_limit_holders(self.user_profile, self.tracker.targets, self.stated_diet)
+        plates = [
+            p for p in (chosen_recipe.get("plates") or [])
+            if not plate_eaten_by(p) or set(plate_eaten_by(p)) & holders
+        ]
+        shown = next(
+            (
+                p for p in plates
+                if is_meat_meal(
+                    str(p.get("recipe_title") or ""),
+                    str(p.get("recipe_ingredients") or ""),
+                    tags=p.get("tags"),
+                    count_fish=self.tracker.counts_fish_as_meat,
+                )
+            ),
+            plates[0] if plates else None,
+        )
+        if shown is None:
+            # Nobody the limit belongs to eats any plate of this meal: an
+            # empty meal, which no meat check can count.
+            return MealCourse(recipe_id="", title="", ingredients="", directions=""), None
+        meal = MealCourse(
+            recipe_id=str(shown.get("recipe_id") or ""),
+            title=str(shown.get("recipe_title") or ""),
+            ingredients=str(shown.get("recipe_ingredients") or ""),
+            directions=str(shown.get("recipe_directions") or ""),
+        )
+        return meal, shown.get("tags")
+
+    def _session_member_nutrition(self, chosen_recipe: Dict[str, Any]) -> Optional[dict]:
+        """The nutrition the tracker counts for this meal.
+
+        The tracker measures the session member's week against their target,
+        so it counts what THEY eat. For an unsplit meal that is the action's
+        own `nutrition` (every plate, already totalled). For a meal with plates
+        for only some diners it is the session member's plates, re-totalled;
+        summing every plate would charge them both halves of a split dinner.
+        """
+        plates = chosen_recipe.get("plates") or []
+        if not any(plate_eaten_by(p) for p in plates):
+            return chosen_recipe.get("nutrition")
+        mine = session_member_share(plates, self.session_member_id)
+        totals: Dict[str, float] = {}
+        counted = 0
+        for plate in mine:
+            nutrition = plate.get("nutrition") or {}
+            if not nutrition:
+                continue
+            counted += 1
+            for key in ("kcal", "calories", "protein_g", "carbs_g", "fat_g"):
+                value = nutrition.get(key)
+                if isinstance(value, (int, float)):
+                    totals[key] = totals.get(key, 0.0) + float(value)
+        if not totals:
+            return None
+        totals["complete"] = counted == len(mine)
+        return totals
 
     def step(self, chosen_recipe: Dict[str, Any]) -> Tuple[Dict[str, Any], float, bool, Dict[str, Any]]:
         """
@@ -209,14 +299,22 @@ class WeeklyMealPlanEnv:
             ),
             directions=chosen_recipe.get("recipe_directions", "")
         )
-        
+        meat_tags = chosen_recipe.get("tags")
+        split = self._is_split(chosen_recipe)
+        if split:
+            meal, meat_tags = self._meat_view(chosen_recipe)
+
         # update_tracker handles meat detection and cumulative nutritional totals.
         # Candidates carry nutrition/tags from the per-day enrichment (M6);
         # both stay optional so bare recipes (pins, fakes) still work.
+        # Meat is read from `meal_ingredients`, every plate: a meal counts as
+        # meat if anyone at the table is served meat. A split meal is the one
+        # exception (`_meat_view`). Calories are the session member's own
+        # (see `_session_member_nutrition`).
         self.tracker.update_tracker(
             meal,
-            nutrition_info=chosen_recipe.get("nutrition"),
-            tags=chosen_recipe.get("tags"),
+            nutrition_info=self._session_member_nutrition(chosen_recipe),
+            tags=meat_tags,
         )
         
         # 2. Calculate Reward
@@ -247,7 +345,16 @@ class WeeklyMealPlanEnv:
         ] or [recipe_id]
         slot = self.meal_types[self.current_meal_idx]
         commit = getattr(self.action_space, "mark_committed", None)
-        if callable(commit):
+        if split:
+            # A split meal is never served again — not as a repeat, not as
+            # tomorrow's leftover lunch. Both are rebuilt from the committed
+            # action, which would copy a two-group meal into a slot as if it
+            # were one dish for everyone. `mark_selected` is the "no way
+            # back" route pinned and downvoted dishes already take.
+            for plate_id in plate_ids:
+                if plate_id:
+                    self.action_space.mark_selected(plate_id)
+        elif callable(commit):
             # The chosen action goes too, so tomorrow's lunch can be built from
             # the dinner actually served (M10 leftovers). An action space that
             # predates it takes three arguments, and is called with three —

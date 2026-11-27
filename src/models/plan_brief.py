@@ -116,6 +116,12 @@ class PlanBrief:
     # (plan_verifier) — sent to the search as `exclude_ingredients` by the
     # fetch sites, expanded into what recipes call them.
     dislikes: tuple[str, ...] = ()
+    # Each diner's OWN diet tags and dislikes, keyed by member id, when more
+    # than one person is eating: `{member_id: {"diet": [...], "dislikes":
+    # [...]}}`. `diet` and `dislikes` above are the table's union, which is
+    # what every plate for the whole table is checked against; a plate marked
+    # for some diners (`eaten_by`) is checked against theirs. Empty when solo.
+    diner_rules: dict[str, dict] = field(default_factory=dict)
 
     # ── policy ──────────────────────────────────────────────────────────
     relaxation_order: tuple[str, ...] = DEFAULT_RELAXATION_ORDER
@@ -175,6 +181,7 @@ class PlanBrief:
             anchors=dict(getattr(state, "anchors", {}) or {}),
             exclude_recipe_ids=tuple(profile.get("_excluded_recipe_ids") or ()),
             dislikes=tuple(str(d) for d in (profile.get("food_dislikes") or ()) if d),
+            diner_rules=_diner_rules(profile),
         )
 
     def with_strategy(self, proposal: dict, vocabularies: Optional[dict] = None) -> "PlanBrief":
@@ -304,6 +311,12 @@ class PlanBrief:
             "pantry": list(self.pantry),
             "anchors": dict(self.anchors),
             "dislikes": list(self.dislikes),
+            # Only for a table of several, so a solo plan's dict is unchanged.
+            **({"diners": {
+                member: {"diet": list(rule.get("diet") or ()),
+                         "dislikes": list(rule.get("dislikes") or ())}
+                for member, rule in self.diner_rules.items()
+            }} if self.diner_rules else {}),
         }
 
     def facet_kwargs(self) -> dict:
@@ -346,6 +359,34 @@ def _as_int(value) -> Optional[int]:
     except (TypeError, ValueError):
         return None
     return number if number > 0 else None
+
+
+def _diner_rules(profile: dict) -> dict[str, dict]:
+    """Each diner's own diet tags and dislikes, for a table of several.
+
+    Diet tags go through `normalize_diet_tags`, the same normalisation the
+    table's `diet` gets, so a plate is checked in one vocabulary. A diet the
+    member stated in chat this session (`_diet_tags`) is the session member's
+    and joins their rule only. A diner with no member id cannot be named by a
+    plate's `eaten_by` and is left out.
+    """
+    from models.household import HouseholdContext
+    from services.candidates_client import normalize_diet_tags
+
+    household = HouseholdContext.from_profile(profile)
+    if household is None or not household.is_group:
+        return {}
+    stated = list(profile.get("_diet_tags") or [])
+    rules: dict[str, dict] = {}
+    for diner in household.diners:
+        if not diner.member_id:
+            continue
+        diet = normalize_diet_tags((stated if diner.primary else []) + list(diner.diet))
+        rules[diner.member_id] = {
+            "diet": tuple(diet),
+            "dislikes": tuple(str(d) for d in diner.food_dislikes if d),
+        }
+    return rules
 
 
 def _kcal_target(profile: dict, params: dict) -> Optional[float]:

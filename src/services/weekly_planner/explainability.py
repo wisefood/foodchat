@@ -56,8 +56,14 @@ import re
 from collections import Counter
 from typing import Any, Dict, List, Optional
 
+from models.household import (
+    meat_limit_holders, plate_eaten_by, session_member_entries, session_member_id,
+)
 from services.adapted_recipes import ADAPTED_REASON
-from services.transparency import constraints_ledger, match_reasons, personalization_summary
+from services.transparency import (
+    SPLIT_LEDGER_KEY, constraints_ledger, diner_names, match_reasons,
+    personalization_summary, split_chip, split_ledger_row,
+)
 
 from .day_summary import classify_meal, is_meat_meal
 from .planner import nameable_phrases
@@ -156,6 +162,77 @@ def attach_match_reasons(plan_entries: List[dict], profile: dict) -> None:
         if recipe.get("adapted"):
             reasons.append(dict(ADAPTED_REASON))
         recipe["match_reasons"] = reasons
+
+
+# --------------------------------------------------------------------- #
+# Split meals (household split slots)                                     #
+#                                                                         #
+# When no recipe suits everyone at the table for a slot, the planner      #
+# serves part of the table a second dish (`WeeklyPlanner._split_meal`).   #
+# Read off the entries' `eaten_by`, like repeats, so a reloaded or        #
+# patched plan explains its splits exactly as a fresh one does.           #
+# --------------------------------------------------------------------- #
+
+# Ledger row key, for a consumer that looks the row up rather than matching
+# its wording. The chip and the row are worded in `transparency`, shared with
+# the daily plan.
+SPLIT_KEY = SPLIT_LEDGER_KEY
+
+
+def split_facts(plan_entries: List[dict], profile: dict) -> List[dict]:
+    """Every split meal in the plan, in plan order.
+
+    ``[{day, meal_type, groups: [{names, titles}]}]``: one item per meal
+    whose rows carry `eaten_by`, groups in the order the rows are stored
+    (the session member's first). Empty for any plan without a split meal.
+    """
+    names = diner_names(profile)
+    meals: Dict[tuple, List[dict]] = {}
+    for entry in plan_entries:
+        if plate_eaten_by(entry):
+            meals.setdefault((entry.get("day"), entry.get("meal_idx")), []).append(entry)
+    facts = []
+    for (day, _idx), rows in meals.items():
+        groups: List[dict] = []
+        for row in rows:
+            who = [names.get(m, m) for m in plate_eaten_by(row)]
+            group = next((g for g in groups if g["names"] == who), None)
+            if group is None:
+                group = {"names": who, "titles": []}
+                groups.append(group)
+            group["titles"].append(_title(_recipe(row)))
+        facts.append({
+            "day": day, "meal_type": rows[0].get("meal_type", ""), "groups": groups,
+        })
+    return facts
+
+
+def attach_split_reasons(plan_entries: List[dict], profile: dict) -> None:
+    """Put "just for audit-base" first on every plate of a split meal.
+
+    It is the strongest thing to know about the card: without it, two
+    dinners on one day read as two dinners for everyone. Plates for the
+    whole table get nothing.
+    """
+    names = diner_names(profile)
+    for entry in plan_entries:
+        who = [names.get(m, m) for m in plate_eaten_by(entry)]
+        if not who:
+            continue
+        recipe = _recipe(entry)
+        if not recipe:
+            continue
+        chip = split_chip(who)
+        reasons = [r for r in (recipe.get("match_reasons") or []) if r.get("label") != chip["label"]]
+        recipe["match_reasons"] = [chip, *reasons]
+
+
+def _split_row(splits: List[dict]) -> dict:
+    """The ledger row that says one dish for everyone was not possible."""
+    return split_ledger_row([
+        (_slot_name(fact), [(g["names"], g["titles"]) for g in fact["groups"]])
+        for fact in splits
+    ])
 
 
 # --------------------------------------------------------------------- #
@@ -652,13 +729,21 @@ def calorie_budget_status(
     return "on_track"
 
 
-def nutrition_metrics(plan_entries: List[dict], targets: Dict[str, float]) -> dict:
+def nutrition_metrics(
+    plan_entries: List[dict], targets: Dict[str, float], member_id: str = "",
+) -> dict:
     """Weekly totals + daily average vs target, with honest coverage.
 
     Totals are computed from the FINAL entries (post-enrichment,
     post-adapted-overlay) — what the member will actually see — not from
     the selection-time tracker, whose view can miss pinned dishes.
+
+    Only the plates the session member eats are counted
+    (`session_member_entries`): the targets are theirs, and a split meal's
+    other plate is someone else's dinner. A plan with no split meal is
+    counted whole, exactly as before.
     """
+    plan_entries = session_member_entries(plan_entries, member_id)
     keys = (
         ("kcal", ("kcal", "calories")),
         ("protein_g", ("protein_g", "protein")),
@@ -711,14 +796,17 @@ def nutrition_metrics(plan_entries: List[dict], targets: Dict[str, float]) -> di
     }
 
 
-def day_breakdown(plan_entries: List[dict], day_summaries: Dict[int, str]) -> List[dict]:
+def day_breakdown(
+    plan_entries: List[dict], day_summaries: Dict[int, str], member_id: str = "",
+) -> List[dict]:
     """Per-day justification rows: headline, kcal, and reason highlights.
 
     Expects ``attach_match_reasons`` to have run — highlights quote the
     strongest chip per meal ("Grilled Salmon: one of your favorites").
+    A day's kcal is the session member's, like `nutrition_metrics`.
     """
     by_day: Dict[int, List[dict]] = {}
-    for entry in plan_entries:
+    for entry in session_member_entries(plan_entries, member_id):
         by_day.setdefault(int(entry.get("day", 0)), []).append(entry)
 
     days = []
@@ -1148,12 +1236,23 @@ def build_weekly_explainability(
     checklist = guideline_checklist(
         variety["category_distribution"], variety["total_meals"], profile,
     )
-    nutrition = nutrition_metrics(plan_entries, targets)
-    days = day_breakdown(plan_entries, day_summaries or {})
+    splits = split_facts(plan_entries, profile)
+    attach_split_reasons(plan_entries, profile)
+    member_id = session_member_id(profile)
+    nutrition = nutrition_metrics(plan_entries, targets, member_id)
+    days = day_breakdown(plan_entries, day_summaries or {}, member_id)
 
+    # A plate of a split meal counts against the meat limit only if a diner
+    # the limit belongs to eats it (`meat_limit_holders`): the others' lamb is
+    # not meat in the vegetarian's week. Plates for the whole table — every
+    # plate of an unsplit plan — count exactly as before.
+    holders = (
+        meat_limit_holders(profile, targets) if splits else set()
+    )
     meat_count = sum(
         1 for e in plan_entries
-        if is_meat_meal(
+        if (not plate_eaten_by(e) or set(plate_eaten_by(e)) & holders)
+        and is_meat_meal(
             _title(_recipe(e)), _ingredients(_recipe(e)),
             tags=_recipe(e).get("tags"),
             count_fish=tracker.counts_fish_as_meat,
@@ -1163,6 +1262,8 @@ def build_weekly_explainability(
         profile, meat_count, targets, events, downvoted_count, nutrition,
         repeats=repeats,
     )
+    if splits:
+        ledger.append(_split_row(splits))
 
     relaxed = [e for e in events if e.get("type") == "meat_limit_relaxed"]
     pinned_count = sum(1 for e in plan_entries if _recipe(e).get("pinned"))
@@ -1178,6 +1279,11 @@ def build_weekly_explainability(
         repeats=repeats,
         meat_limit_chosen=bool(targets.get("meat_limit_explicit")),
     )
+    if splits:
+        reasoning = (reasoning + " " if reasoning else "") + (
+            f"No recipe suited everyone at the table for {len(splits)} meal(s), "
+            "so part of the table has its own dish there."
+        )
 
     return {
         "constraints_applied": ledger,

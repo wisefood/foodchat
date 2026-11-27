@@ -219,6 +219,9 @@ class RecipeActionSpace:
         # Per-day ROLE-scoped pools, keyed by day — `{(slot, role): [...]}`.
         # Only populated on the multi-plate path.
         self._role_cache: Dict[int, Dict[tuple, list]] = {}
+        # One group's pool for one unfillable slot, keyed by (day, slot, diet,
+        # dislikes). Only populated when a slot has no shared dish at all.
+        self._group_pools: Dict[tuple, List[Dict[str, Any]]] = {}
         # Recipes that may never appear (again): member-pinned anchors and
         # downvoted dishes, registered by the service through `mark_selected`.
         # Distinct from `_commitments` below — this list has no way back.
@@ -519,6 +522,177 @@ class RecipeActionSpace:
                 event["injected"] = len(injected)
             self.selection_events.append(event)
         return actions
+
+    # ------------------------------------------------------------------ #
+    # Split meals: when no dish suits the whole table (household split   #
+    # slots, phase 2 — HOUSEHOLD_SPLIT_SLOTS_PLAN.md, trigger A)         #
+    # ------------------------------------------------------------------ #
+
+    def split_options(
+        self, meal_type: Union[str, int], current_state: Dict[str, Any]
+    ) -> Optional[List[tuple]]:
+        """Two groups of diners and a candidate pool each, or ``None``.
+
+        Only asked when `get_candidate_actions` returned nothing for the slot,
+        which used to end the plan with `PlanGenerationError`. So this can
+        only ever turn a failed week into a planned one; it changes nothing
+        about a slot the table can share.
+
+        Returns ``[(DinerGroup, actions), (DinerGroup, actions)]``, the
+        session member's group first, for the first partition
+        (`HouseholdContext.split_partitions`) under which BOTH groups have a
+        candidate. Each group's pool is fetched under that group's own diet
+        and dislikes, every allergen at the table, any diet stated for this
+        plan, and the day's exclusions.
+
+        ``None`` — and the slot fails exactly as before — for a solo plan, a
+        multi-plate plan (a split there would have to compose two meals; not
+        built), a table whose diners cannot be told apart by diet or
+        dislikes, or when no partition leaves both groups something to eat.
+        """
+        from models.household import HouseholdContext
+
+        if self.multi_plate:
+            return None
+        household = HouseholdContext.from_profile(self.user_profile)
+        if household is None:
+            return None
+        day = int(current_state.get("day", 1))
+        slot = self._slot_name(meal_type)
+        tried = []
+        for groups in household.split_partitions():
+            pools = []
+            for group in groups:
+                pool = self._group_pool(day, slot, group)
+                if not pool:
+                    break
+                pools.append((group, pool))
+            else:
+                return pools
+            tried.append([list(g.names) for g in groups])
+        if tried:
+            self.selection_events.append({
+                "type": "split_not_possible",
+                "day": day,
+                "meal_type": slot,
+                "partitions_tried": tried,
+            })
+        return None
+
+    def _slot_name(self, meal_type: Union[str, int]) -> str:
+        if isinstance(meal_type, int):
+            slots = self._slots()
+            return slots[meal_type] if 0 <= meal_type < len(slots) else slots[0]
+        return str(meal_type).lower()
+
+    def _group_pool(self, day: int, slot: str, group) -> List[Dict[str, Any]]:
+        """One group's candidates for one slot, as plain actions.
+
+        The profile is the table's with the group's diet and dislikes in
+        place of the union, so every other setting (cooking time, Nutri-Score
+        floor, facets, favourites boost) is what the shared fetch used.
+        Allergens are the table's: a second dish from the same kitchen is no
+        place for another diner's allergen. A diet stated for this plan is
+        applied to every group, because it was applied to the shared pool.
+
+        Cached per (day, slot, restrictions), so trying several partitions
+        never fetches the same group twice. Recipes already barred or
+        committed this week are excluded, and nothing here is a repeat.
+        """
+        stated = [d for d in self.diet if d not in (self.user_profile.get("diet") or [])]
+        normalized_diet = normalize_diet_tags(list(group.diet) + stated)
+        key = (day, slot, tuple(sorted(normalized_diet)), tuple(group.dislikes))
+        cache = self._group_pools
+        if key in cache:
+            return cache[key]
+
+        profile = {**self.user_profile, "diet": list(group.diet),
+                   "food_dislikes": list(group.dislikes)}
+        cuisines, _liked = CANDIDATES.split_cuisines(profile.get("food_likes") or [])
+        exclusions = self._fetch_exclusions(day)
+        pool = _fetch_candidate_pool(
+            profile=profile,
+            allergens=self.allergens,
+            diet=normalized_diet,
+            cuisines=cuisines,
+            exclude_recipe_ids=exclusions,
+            limit_per_slot=DAILY_POOL_LIMIT,
+            slots=(slot,),
+        )
+        candidates = [
+            c for c in (pool.get(slot) or [])
+            if c.recipe_id not in self._commitments
+            and c.recipe_id not in self._selected_ids
+            and c.recipe_id not in exclusions
+        ]
+        if candidates:
+            self._enrichment.update(
+                CANDIDATES.fetch_details([c.recipe_id for c in candidates])
+            )
+        actions = []
+        for c in candidates:
+            action = {
+                "recipe_id": c.recipe_id,
+                "recipe_title": c.title,
+                "recipe_ingredients": c.ingredients,
+                "recipe_directions": c.directions,
+            }
+            rich = self._enrichment.get(c.recipe_id)
+            if rich:
+                nutrition = rich.nutrition_dict()
+                if nutrition:
+                    action["nutrition"] = nutrition
+                action["tags"] = rich.tags or []
+                action["dish_types"] = rich.dish_types or []
+            actions.append(action)
+        cache[key] = actions
+        return actions
+
+    @staticmethod
+    def split_action(picks: List[tuple]) -> Dict[str, Any]:
+        """One split meal as the action dict the MDP understands.
+
+        ``picks`` is ``[(DinerGroup, chosen action), ...]``, the session
+        member's group first. Same shape as a composed meal (`_as_action`):
+        the top-level `recipe_*`, `nutrition` and `tags` are the session
+        member's plate, so the scorer, the calorie tracker and every "first
+        main" reader see what they eat; `meal_ingredients` is every plate,
+        because the shopping list and the variety check are about the whole
+        kitchen; each plate carries `eaten_by`.
+        """
+        first = picks[0][1]
+        plates = []
+        for group, action in picks:
+            plates.append({
+                "role": "main",
+                "recipe_id": action.get("recipe_id"),
+                "recipe_title": action.get("recipe_title", ""),
+                "recipe_ingredients": action.get("recipe_ingredients", ""),
+                "recipe_directions": action.get("recipe_directions", ""),
+                "nutrition": action.get("nutrition"),
+                "tags": list(action.get("tags") or []),
+                "eaten_by": list(group.members),
+            })
+        split = {
+            "recipe_id": first.get("recipe_id"),
+            "recipe_title": first.get("recipe_title", ""),
+            "recipe_ingredients": first.get("recipe_ingredients", ""),
+            "recipe_directions": first.get("recipe_directions", ""),
+            "meal_ingredients": " ; ".join(
+                str(action.get("recipe_ingredients") or "") for _g, action in picks
+            ),
+            "tags": list(first.get("tags") or []),
+            "plates": plates,
+            "split": [
+                {"members": list(group.members), "names": list(group.names),
+                 "recipe_id": action.get("recipe_id"),
+                 "recipe_title": action.get("recipe_title", "")}
+                for group, action in picks
+            ],
+        }
+        if first.get("nutrition"):
+            split["nutrition"] = dict(first["nutrition"])
+        return split
 
     def _slots(self) -> List[str]:
         """The meal slots this plan needs a pool for."""

@@ -61,6 +61,9 @@ def _as_meal_plan(plan_entries: list[dict]):
             # Two entries sharing a slot already became two plates here; what
             # they lacked was which plate each one was.
             role=str(entry.get("role") or "main"),
+            # And whose plate it is, so the verifier checks a split meal's
+            # plates against the diners who eat them.
+            eaten_by=tuple(str(m) for m in (entry.get("eaten_by") or ())),
         ))
 
     days = [

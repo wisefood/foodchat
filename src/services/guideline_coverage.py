@@ -339,12 +339,16 @@ def shape(spec, targets: list[CoverageTarget]):
 # ── measuring what came back ─────────────────────────────────────────────
 
 def _plates(plan) -> list:
+    """`(day, plate)` for every plate the session member eats. The rules
+    were resolved for them, so a split meal's other dish is not counted."""
+    from models.household import session_member_share
+
     days = getattr(plan, "day_plans", None) or getattr(plan, "days", None) or []
     return [
         (int(getattr(day, "day", 1) or 1), plate)
         for day in days
         for meal in (getattr(day, "meals", None) or [])
-        for plate in (getattr(meal, "plates", None) or [])
+        for plate in session_member_share(getattr(meal, "plates", None) or [])
         if getattr(plate, "recipe_id", "")
     ]
 

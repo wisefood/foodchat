@@ -41,6 +41,7 @@ import logging
 from dataclasses import dataclass, field
 from typing import Optional
 
+from models.household import session_member_share
 from services.candidates_client import allergen_conflict, allergen_label_match, display_allergen
 
 logger = logging.getLogger(__name__)
@@ -244,6 +245,33 @@ def _text(plate) -> str:
     return f"{getattr(plate, 'title', '')} {getattr(plate, 'ingredients', '')}".lower()
 
 
+def _rule_for(plate, requested: dict, key: str, table: list) -> list:
+    """The diet tags or dislikes ONE plate is checked against.
+
+    A plate for the whole table (no `eaten_by`, which is every plate of an
+    unsplit plan) is checked against the table's union, ``table``. A plate
+    marked for some diners is checked against the union of THEIR rules from
+    ``requested["diners"]``: a lamb plate for the non-vegetarians does not
+    break the vegetarian's diet. If any eater is unknown to the brief, the
+    table's rules apply — the stricter reading, never the looser one.
+
+    Allergens never come through here. Every plate is checked against every
+    allergen at the table, whoever eats it (cross-contact).
+    """
+    from models.household import plate_eaten_by
+
+    who = plate_eaten_by(plate)
+    diners = requested.get("diners") or {}
+    if not who or not diners or any(member not in diners for member in who):
+        return table
+    out: list = []
+    for member in who:
+        for value in diners[member].get(key) or ():
+            if value not in out:
+                out.append(value)
+    return out
+
+
 def verify(plan, requested: dict, enrichment: Optional[dict] = None) -> VerificationReport:
     """What the plan actually shows, against what was asked for.
 
@@ -341,9 +369,24 @@ def _check_diet(plates, requested, enrichment) -> Optional[Check]:
     if not diet:
         return None
 
+    # Each plate with the diet that applies to it (`_rule_for`). A plate
+    # whose eaters follow no diet has nothing to be checked against and is
+    # left out of every count below; on an unsplit plan that is no plate.
+    subject = []
+    for plate in plates:
+        wanted = [
+            str(d).strip().lower()
+            for d in _rule_for(plate, requested, "diet", diet) if str(d).strip()
+        ]
+        if wanted:
+            subject.append((plate, wanted))
+    if not subject:
+        return None
+    plates = [plate for plate, _wanted in subject]
+
     offenders: list[str] = []
     checked = 0
-    for plate in plates:
+    for plate, wanted in subject:
         rich = enrichment.get(plate.recipe_id)
         tags = {str(t).lower() for t in (getattr(rich, "diet_tags", None) or [])}
         if not tags:
@@ -354,7 +397,7 @@ def _check_diet(plates, requested, enrichment) -> Optional[Check]:
         # served by either.
         if not any(
             want in tags or any(t.startswith(want) or want in t for t in tags)
-            for want in diet
+            for want in wanted
         ):
             offenders.append(plate.recipe_id)
 
@@ -477,7 +520,9 @@ def _heaviest_plate(plan, enrichment, day_number: int):
         if int(getattr(day, "day", 1) or 1) != day_number:
             continue
         for meal in day.meals:
-            for plate in meal.plates:
+            # The session member's plates: a split meal's other dish is
+            # someone else's dinner, and the target is the member's.
+            for plate in session_member_share(meal.plates):
                 if not plate.recipe_id:
                     continue
                 kcal = _measured(plate, enrichment, "kcal", "kcal")
@@ -538,7 +583,12 @@ def _check_kcal(plan, requested, enrichment) -> Optional[Check]:
     for day in plan.day_plans:
         total = 0.0
         counted = 0
-        plates = [p for meal in day.meals for p in meal.plates if p.recipe_id]
+        # What the session member eats: on a split meal (`eaten_by`) the
+        # other group's dish would otherwise count twice against their day.
+        plates = [
+            p for meal in day.meals for p in session_member_share(meal.plates)
+            if p.recipe_id
+        ]
         for plate in plates:
             kcal = _measured(plate, enrichment, "kcal", "kcal")
             if not isinstance(kcal, (int, float)):
@@ -705,7 +755,9 @@ def _check_dislikes(plates, requested) -> Optional[Check]:
     found: list[dict] = []
     offenders: list[str] = []
     for plate in plates:
-        for dislike in dislike_hits(_text(plate), dislikes):
+        # A plate marked for some diners is checked against their dislikes
+        # only: olives on a plate Anna does not eat are not Anna's problem.
+        for dislike in dislike_hits(_text(plate), _rule_for(plate, requested, "dislikes", dislikes)):
             found.append({"dish": plate.title, "dislike": dislike})
             rid = getattr(plate, "recipe_id", None)
             if rid and rid not in offenders:
