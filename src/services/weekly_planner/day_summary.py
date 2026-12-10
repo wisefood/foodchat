@@ -210,6 +210,32 @@ def classify_meal(recipe: dict) -> str:
     return "vegetarian"
 
 
+def land_meat_category(recipe: dict) -> Optional[str]:
+    """``"red meat"`` / ``"poultry"`` when the dish has land meat in it, else None.
+
+    ``classify_meal`` gives a dish ONE category and checks fish first, so a
+    dish with both ("chicken breast, tuna & pasta", paella, surf and turf) is
+    "fish", which is right for counting fish meals and wrong for a
+    pescatarian, who eats the fish but not the chicken. This asks only the
+    land-meat question, from the same text and with the same tag override.
+    A dish already classified as red meat or poultry answers with that.
+    """
+    category = classify_meal(recipe)
+    if category in ("red meat", "poultry"):
+        return category
+    if category != "fish":
+        return None
+    text = meat_text(
+        " ".join(str(recipe.get(k) or "") for k in ("recipe_title", "title")),
+        " ".join(str(recipe.get(k) or "") for k in ("recipe_ingredients", "ingredients")),
+    )
+    if _matches(text, RED_MEAT_KEYWORDS):
+        return "red meat"
+    if _matches(text, POULTRY_KEYWORDS):
+        return "poultry"
+    return None
+
+
 def recipe_kcal(source: dict) -> Optional[float]:
     """Per-serving kcal from a recipe or candidate dict, None when unknown.
 

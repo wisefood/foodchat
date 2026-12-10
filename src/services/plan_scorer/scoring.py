@@ -75,7 +75,7 @@ from models.pasted_plan import (
 from services.candidates_client import DIET_FILTER, allergen_conflict, diet_tag_status
 from services.plan_scoring import food_variety_score, guidelines_text, ingredient_names
 from services.transparency import constraints_ledger
-from services.weekly_planner.day_summary import UNKNOWN_CATEGORY, classify_meal
+from services.weekly_planner.day_summary import UNKNOWN_CATEGORY, classify_meal, land_meat_category
 from services.weekly_planner.explainability import (
     MEAT_LIMIT_KEY,
     attach_match_reasons,
@@ -134,7 +134,6 @@ CHECKABLE_DIETS = frozenset({
     "gluten_free", "dairy_free", "nut_free",
 })
 _ANIMAL = frozenset({"red meat", "poultry", "fish"})
-_MEAT = frozenset({"red meat", "poultry"})
 # "gluten-free pasta" names a food that is not a gluten food: the qualifier and
 # the word it qualifies are removed together before the check.
 _GLUTEN_FREE = re.compile(r"\bgluten[\s-]*free(?:\s+[a-z]+)?\b", re.IGNORECASE)
@@ -247,7 +246,8 @@ def diet_conflict(meal: GroundedMeal, diet_tag: str, guessed: bool = False) -> O
             return "honey"
         return None
     if diet_tag in ("pescatarian", "pescatarian_safe"):
-        return category if category in _MEAT else None
+        # Not `category`: a dish with fish AND meat is classified "fish".
+        return land_meat_category(dish)
     if diet_tag == "gluten_free":
         plain = _GLUTEN_FREE.sub(" ", text)
         if allergen_conflict(plain, ["gluten"]) or any(
@@ -993,8 +993,12 @@ class PastedPlanScorer:
         # the variety line said 2 poultry and 2 red meat: one read the
         # member's "caesar salad", the other the closest recipe's "Chicken
         # Caesar salad".
-        meat_groups = {"red meat", "poultry"} | ({"fish"} if tracker.counts_fish_as_meat else set())
-        meat_entries = [e for e in everything if classify_meal(e["recipe"]) in meat_groups]
+        # A fish dish with chicken in it is a meat meal for a pescatarian too.
+        meat_entries = [
+            e for e in everything
+            if land_meat_category(e["recipe"])
+            or (tracker.counts_fish_as_meat and classify_meal(e["recipe"]) == "fish")
+        ]
         meat_count = len(meat_entries)
         guessed_meat = sum(
             1 for e in meat_entries if e["recipe"].get("meal_category_basis") == TYPICAL_SERVING
