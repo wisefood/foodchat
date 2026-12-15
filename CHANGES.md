@@ -2,6 +2,10 @@
 
 ---
 
+# FoodChat — Change Log (newest first)
+
+---
+
 # Clarification: what the conversation already said counts as an answer
 
 > **Date:** 2026-11-16

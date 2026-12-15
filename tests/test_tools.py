@@ -482,8 +482,9 @@ class TestSwapMealNamesTheDayTheReaderCanRead:
             def __init__(self, _svc):
                 pass
 
-            def process(self, session_id, message):
+            def process(self, session_id, message, **kwargs):
                 sent["message"] = message
+                sent.update(kwargs)
                 return type("O", (), {"text": "done", "changed_slots": [],
                                       "unresolved": False})()
 

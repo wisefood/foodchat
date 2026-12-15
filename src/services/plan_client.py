@@ -211,6 +211,10 @@ class PlanClient:
         favorite_recipe_ids: Optional[list[str]] = None,
         max_minutes: Optional[int] = None,
         min_nutri_score: Optional[str] = None,
+        # Seconds this call may take; None is the service-wide default. A
+        # caller working to its own deadline (a swap from the meal card) passes
+        # what it has left, so one slow answer cannot outlast the gateway.
+        timeout: Optional[float] = None,
     ) -> dict[str, Any]:
         """Ask RecipeWrangler to assemble a plan.
 
@@ -312,7 +316,7 @@ class PlanClient:
             payload["cuisines"],
             max_minutes,
         )
-        with httpx.Client(timeout=REQUEST_TIMEOUT_SECONDS) as client:
+        with httpx.Client(timeout=timeout or REQUEST_TIMEOUT_SECONDS) as client:
             response = client.post(
                 f"{self.base_url}/api/v2/tools/plan_meals", json=payload
             )
@@ -332,6 +336,7 @@ class PlanClient:
         favorite_recipe_ids: Optional[list[str]] = None,
         max_minutes: Optional[int] = None,
         min_nutri_score: Optional[str] = None,
+        timeout: Optional[float] = None,
     ) -> list[CandidateRecipe]:
         """Search the corpus by free text, honouring the member's constraints.
 
@@ -377,7 +382,7 @@ class PlanClient:
         if min_nutri_score:
             payload["min_nutri_score"] = str(min_nutri_score).upper()
         try:
-            with httpx.Client(timeout=REQUEST_TIMEOUT_SECONDS) as client:
+            with httpx.Client(timeout=timeout or REQUEST_TIMEOUT_SECONDS) as client:
                 response = client.post(
                     f"{self.base_url}/api/v2/tools/find_recipes", json=payload
                 )

@@ -813,7 +813,7 @@ def replace_day(session_id: str, day: int, note: str = "") -> dict:
 def swap_meal(
     session_id: str, meal_type: str, directive: str, day: Optional[int] = None
 ) -> dict:
-    from services.edit_service import EditService
+    from services.edit_service import SWAP_BUDGET_SECONDS, EditService
 
     edit_service = EditService(_services().session_service)
 
@@ -824,8 +824,17 @@ def swap_meal(
     # edit came back asking which day it was.
     weekdays = _canvas_kind(_session(session_id)) == "weekly"
     where = f"{_day_label(day, weekdays=weekdays)} " if day else ""
+    request = f"swap {where}{meal_type} for {directive}".strip()
     outcome = edit_service.process(
-        session_id, f"swap {where}{meal_type} for {directive}".strip()
+        session_id, request,
+        # Already structured: asking a model to read meal, day and directive
+        # back out of a sentence built from them cost a model call per swap,
+        # and a slow or failed one turned a button press into an error.
+        command={"meal_type": meal_type, "day": day, "directive": directive},
+        # The conversation shows the request in the reader's language; the
+        # English sentence is what the edit reads.
+        shown_as=_swap_request_line(meal_type, directive, day, weekdays=weekdays),
+        time_budget=SWAP_BUDGET_SECONDS,
     )
     if getattr(outcome, "unresolved", False):
         raise ToolError(
@@ -837,6 +846,25 @@ def swap_meal(
         "changed": bool(getattr(outcome, "changed_slots", None)),
         "changed_slots": getattr(outcome, "changed_slots", None) or [],
     }
+
+
+def _swap_request_line(
+    meal_type: str, directive: str, day: Optional[int], *, weekdays: bool,
+) -> Optional[str]:
+    """The member's line for a swap, in their language; None keeps the English.
+
+    The English request stays exactly what it was: it is what an English
+    reader has always seen, and what the edit reads.
+    """
+    import texts
+
+    if not texts.active():
+        return None
+    return texts.say(
+        "edit.request",
+        where=texts.slot(meal_type, day, weekdays=weekdays),
+        directive=texts.term(directive),
+    )
 
 
 @tool(

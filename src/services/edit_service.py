@@ -25,9 +25,15 @@ Directive predicates (quantitative when nutrition data exists):
 
 import copy
 import logging
+import os
 import re
+import time
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from typing import Optional
+
+import httpx
 
 import texts
 from agents import EditCommandExtractor
@@ -48,6 +54,52 @@ IDX_MEAL = {v: k for k, v in MEAL_IDX.items()}
 DAY_NAMES = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"]
 CANDIDATE_POOL = 8
 LIGHTER_RATIO = 0.85
+
+# How long a swap from the meal card may spend looking for a replacement.
+#
+# The gateway gives a tool call 90 seconds, then answers 504 whatever FoodChat
+# is doing. A swap's own calls had 60 seconds each (RecipeWrangler's candidates,
+# then its details), so two slow answers in a row outlasted the gateway and the
+# member saw "taking longer than usual" for a swap FoodChat may still have
+# finished. Within this budget each call gets only what is left, and when it
+# runs out the meal is kept and the reply says so.
+SWAP_BUDGET_SECONDS = float(os.getenv("FOODCHAT_SWAP_BUDGET", "40"))
+# Below this, a call is not worth starting: it would time out on the way.
+_MIN_CALL_SECONDS = 3.0
+
+_DEADLINE: ContextVar[Optional[float]] = ContextVar("edit_deadline", default=None)
+
+
+class _OutOfTime(Exception):
+    """The edit's own budget ran out before a replacement was found."""
+
+
+@contextmanager
+def _deadline(seconds: Optional[float]):
+    """Bound this edit's remote calls to ``seconds``; None leaves them as they were."""
+    if not seconds:
+        yield
+        return
+    token = _DEADLINE.set(time.monotonic() + seconds)
+    try:
+        yield
+    finally:
+        _DEADLINE.reset(token)
+
+
+def _bounded() -> dict:
+    """``{"timeout": seconds left}`` for the next remote call, or ``{}`` with no budget.
+
+    Empty with no budget, so a chat-turn edit (and every client stand-in that
+    takes no ``timeout``) calls exactly as before.
+    """
+    deadline = _DEADLINE.get()
+    if deadline is None:
+        return {}
+    left = deadline - time.monotonic()
+    if left < _MIN_CALL_SECONDS:
+        raise _OutOfTime()
+    return {"timeout": left}
 
 
 def _recipe_of(entry: dict) -> dict:
@@ -331,7 +383,39 @@ class EditService:
     # Entry points                                                         #
     # ------------------------------------------------------------------ #
 
-    def process(self, session_id: str, message: str) -> EditOutcome:
+    def process(
+        self, session_id: str, message: str, *,
+        command: Optional[dict] = None,
+        shown_as: Optional[str] = None,
+        time_budget: Optional[float] = None,
+    ) -> EditOutcome:
+        """Run one slot edit.
+
+        ``message`` is what the edit reads: the member's words in a chat turn,
+        or the English sentence the meal card's Swap button stands for.
+
+        ``command`` is the edit already parsed — ``{meal_type, day,
+        directive}`` — from a caller that has it in structured form (the
+        `swap_meal` tool). It skips the model that would only parse it back
+        out of ``message``.
+
+        ``shown_as`` is the member's line in the conversation, when it should
+        differ from ``message``. A button press has no words of its own, and
+        the English sentence it stands for read as if a Hungarian member had
+        typed "swap dinner for lighter".
+
+        ``time_budget`` bounds the edit's calls to RecipeWrangler, in seconds.
+        """
+        with _deadline(time_budget):
+            return self._process(
+                session_id, message, command=command,
+                shown_as=shown_as or message,
+            )
+
+    def _process(
+        self, session_id: str, message: str, *,
+        command: Optional[dict], shown_as: str,
+    ) -> EditOutcome:
         session = self._get_session(session_id)
 
         canvas = session.active_canvas
@@ -339,11 +423,18 @@ class EditService:
             text = texts.say("edit.no_canvas") if texts.active() else (
                 "There's no plan on the canvas yet — ask me for a daily or "
                 "weekly plan first, then I can swap meals in it.")
-            self.session_service.add_message(session_id, "user", message)
+            self.session_service.add_message(session_id, "user", shown_as)
             self.session_service.add_message(session_id, "assistant", text)
             return EditOutcome(text=text)
 
-        command = self.extractor.extract(message, plan_type=canvas.plan_type)
+        if command is not None:
+            command = {
+                "needs_slot_clarification": False, "question": None,
+                **command,
+                "directive": (command.get("directive") or "").strip() or "different",
+            }
+        else:
+            command = self.extractor.extract(message, plan_type=canvas.plan_type)
         if command is None:
             # Not parseable as a slot edit — but the classifier heard a
             # request to change the plan, and "could you rephrase?" answers
@@ -352,7 +443,7 @@ class EditService:
             # which understands free text and stores the turn itself.
             return EditOutcome(text="", unresolved=True)
 
-        self.session_service.add_message(session_id, "user", message)
+        self.session_service.add_message(session_id, "user", shown_as)
 
         # Every edit needs a meal type. A day is needed whenever the plan HAS
         # days — weekly always, and a daily canvas holding a multi-day plan,
@@ -453,8 +544,28 @@ class EditService:
     ) -> tuple[Optional[CandidateRecipe], Optional[RecipeEnrichment], Optional[RecipeEnrichment], dict]:
         """Fetch slot candidates, verify the predicate, pick the replacement.
 
-        Returns (choice, old_enrichment, new_enrichment, facts).
+        Returns (choice, old_enrichment, new_enrichment, facts). An edit that
+        runs out of its time budget finds nothing, with ``facts["failure"]``
+        saying so: the meal stays as it is and the reply says why, instead of
+        the gateway cutting the request off.
         """
+        try:
+            return self._search_replacement(
+                session, meal_type, predicate, old_recipe_id, exclude_ids,
+            )
+        except (_OutOfTime, httpx.TimeoutException) as exc:
+            logger.warning(
+                "[%s] Swap of %s ran out of time (%s) — keeping the meal",
+                session.session_id, meal_type, type(exc).__name__,
+            )
+            return None, None, None, {
+                "directive": predicate.directive, "failure": "out_of_time",
+            }
+
+    def _search_replacement(
+        self, session, meal_type: str, predicate: DirectivePredicate,
+        old_recipe_id: str, exclude_ids: list[str],
+    ) -> tuple[Optional[CandidateRecipe], Optional[RecipeEnrichment], Optional[RecipeEnrichment], dict]:
         # The standing constraints, applied to the profile this fetch uses. An
         # edit is a fetch like any other: "swap the dinner, but keep it under
         # 20 minutes" has to narrow the replacement pool, and the pool is
@@ -481,7 +592,9 @@ class EditService:
         ):
             named = self._resolve_named_dish(predicate.directive, profile, exclude_ids)
             if named is not None:
-                enrichment = self.client.fetch_details([old_recipe_id, named.recipe_id])
+                enrichment = self.client.fetch_details(
+                    [old_recipe_id, named.recipe_id], **_bounded(),
+                )
                 facts = {
                     "directive": predicate.directive, "verified": False,
                     "named_dish": named.title,
@@ -510,22 +623,27 @@ class EditService:
             # (Neither branch applies the cooking-time slider; that gap is
             # older than the pantry work and belongs to slot_candidates.)
             _cuisines, _ = _CANDS.split_cuisines(profile.get("food_likes") or [])
+            _bounded()  # not started at all when the budget is already spent
             candidates = fetch_pantry_candidates(
                 profile, [predicate.tag], slots=(meal_type,),
                 exclude_recipe_ids=exclude_ids, per_item=CANDIDATE_POOL,
                 cuisines=_cuisines,
             ).get(meal_type, [])
             if not candidates:
-                candidates = self.client.slot_candidates(profile, meal_type, exclude_ids)
+                candidates = self.client.slot_candidates(
+                    profile, meal_type, exclude_ids, **_bounded(),
+                )
         else:
-            candidates = self.client.slot_candidates(profile, meal_type, exclude_ids)
+            candidates = self.client.slot_candidates(
+                profile, meal_type, exclude_ids, **_bounded(),
+            )
 
         if not candidates:
             return None, None, None, {"failure": "no candidates for this slot"}
 
         # One batch details call covers the predicate for old + all candidates.
         enrichment = self.client.fetch_details(
-            [old_recipe_id] + [c.recipe_id for c in candidates]
+            [old_recipe_id] + [c.recipe_id for c in candidates], **_bounded(),
         )
         old_rich = enrichment.get(old_recipe_id)
 
@@ -591,6 +709,7 @@ class EditService:
                 min_nutri_score=profile.get("min_nutri_score"),
                 favorite_recipe_ids=table_favorites(profile),
                 limit=3,
+                **_bounded(),
             )
         except Exception as exc:  # noqa: BLE001
             logger.warning("named-dish search failed for %r: %s", name, exc)
@@ -1094,6 +1213,18 @@ class EditService:
     @staticmethod
     def _failure_text(meal_type, predicate, facts, day=None, *,
                       weekdays: bool = True) -> str:
+        if facts.get("failure") == "out_of_time":
+            # Not "nothing passes the bar": nothing was looked at in full, and
+            # saying otherwise would send the member to relax a requirement
+            # that was never the problem.
+            if texts.active():
+                return texts.say(
+                    "edit.out_of_time",
+                    where=texts.slot(meal_type, day, weekdays=weekdays),
+                )
+            where = EditService._slot_phrase(meal_type, day, weekdays=weekdays)
+            return (f"I couldn't find a replacement for {where} in time, so "
+                    "I kept the meal you have. Try again in a moment.")
         if texts.active():
             text = texts.say(
                 "edit.failed",
