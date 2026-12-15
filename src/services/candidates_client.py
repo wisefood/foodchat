@@ -559,7 +559,8 @@ class RecipeCandidatesClient:
         return cuisines, ingredients
 
     def slot_candidates(
-        self, profile: dict, meal_type: str, exclude_ids: list[str], limit: int = 8
+        self, profile: dict, meal_type: str, exclude_ids: list[str], limit: int = 8,
+        timeout: Optional[float] = None,
     ) -> list[CandidateRecipe]:
         """Candidates for one slot, from `/api/v2/tools/plan_meals`.
 
@@ -570,13 +571,20 @@ class RecipeCandidatesClient:
         Only the requested slot is asked for: a single-slot swap does not touch
         the other meals, and asking for them would spend the exclusion budget on
         recipes nobody will look at.
+
+        ``timeout`` is for a caller working to its own deadline, and such a
+        caller is told when it ran out (``httpx.TimeoutException``) instead of
+        getting ``[]``: "no recipe passed" and "no answer in time" are
+        different sentences to the member. Without it, any failure is ``[]``.
         """
         from services import intent_facets
         from services.plan_client import PLANNER
 
         cuisines, _ = self.split_cuisines(profile.get("food_likes") or [])
+        bounded = {"timeout": timeout} if timeout is not None else {}
         try:
             envelope = PLANNER.plan_meals(
+                **bounded,
                 days=1,
                 slots=(meal_type,),
                 count_per_slot=limit,
@@ -590,6 +598,8 @@ class RecipeCandidatesClient:
                 min_nutri_score=profile.get("min_nutri_score"),
             )
         except Exception as exc:  # noqa: BLE001
+            if timeout is not None and isinstance(exc, httpx.TimeoutException):
+                raise
             logger.error("slot candidate fetch failed for %s: %s", meal_type, exc)
             return []
 
@@ -688,18 +698,21 @@ class RecipeCandidatesClient:
             return None
         return profile_nutrition(data)
 
-    def fetch_details(self, recipe_ids: list[str]) -> dict[str, RecipeEnrichment]:
+    def fetch_details(
+        self, recipe_ids: list[str], timeout: Optional[float] = None,
+    ) -> dict[str, RecipeEnrichment]:
         """Batch nutrition/image/tag details (M4 enrichment + edit predicates).
 
         Wraps ``POST /api/v1/recipes/details``. Best-effort: failures return
         {} and unknown ids are simply absent — enrichment must never block a
-        plan response.
+        plan response. A caller that passes its own ``timeout`` gets the
+        ``httpx.TimeoutException`` instead, as `slot_candidates` explains.
         """
         ids = [str(r) for r in recipe_ids if r]
         if not ids:
             return {}
         try:
-            with httpx.Client(timeout=REQUEST_TIMEOUT_SECONDS) as client:
+            with httpx.Client(timeout=timeout or REQUEST_TIMEOUT_SECONDS) as client:
                 response = client.post(
                     f"{self.base_url}/api/v1/recipes/details",
                     json={"recipe_ids": ids[:30]},
@@ -707,6 +720,8 @@ class RecipeCandidatesClient:
                 response.raise_for_status()
                 results = response.json().get("results", {})
         except httpx.HTTPError as e:
+            if timeout is not None and isinstance(e, httpx.TimeoutException):
+                raise
             logger.warning("Batch details fetch failed (%d ids): %s", len(ids), e)
             return {}
 
