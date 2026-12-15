@@ -538,19 +538,18 @@ class EditService:
             return False
         return plan is not None and len(plan.day_plans) > 1
 
-    def _find_replacement(
+    def _replacement_in_time(
         self, session, meal_type: str, predicate: DirectivePredicate,
         old_recipe_id: str, exclude_ids: list[str],
     ) -> tuple[Optional[CandidateRecipe], Optional[RecipeEnrichment], Optional[RecipeEnrichment], dict]:
-        """Fetch slot candidates, verify the predicate, pick the replacement.
+        """`_find_replacement`, within the edit's time budget when it has one.
 
-        Returns (choice, old_enrichment, new_enrichment, facts). An edit that
-        runs out of its time budget finds nothing, with ``facts["failure"]``
+        An edit that runs out of time finds nothing, with ``facts["failure"]``
         saying so: the meal stays as it is and the reply says why, instead of
         the gateway cutting the request off.
         """
         try:
-            return self._search_replacement(
+            return self._find_replacement(
                 session, meal_type, predicate, old_recipe_id, exclude_ids,
             )
         except (_OutOfTime, httpx.TimeoutException) as exc:
@@ -562,10 +561,14 @@ class EditService:
                 "directive": predicate.directive, "failure": "out_of_time",
             }
 
-    def _search_replacement(
+    def _find_replacement(
         self, session, meal_type: str, predicate: DirectivePredicate,
         old_recipe_id: str, exclude_ids: list[str],
     ) -> tuple[Optional[CandidateRecipe], Optional[RecipeEnrichment], Optional[RecipeEnrichment], dict]:
+        """Fetch slot candidates, verify the predicate, pick the replacement.
+
+        Returns (choice, old_enrichment, new_enrichment, facts).
+        """
         # The standing constraints, applied to the profile this fetch uses. An
         # edit is a fetch like any other: "swap the dinner, but keep it under
         # 20 minutes" has to narrow the replacement pool, and the pool is
@@ -739,7 +742,7 @@ class EditService:
 
         old_course = getattr(plan, meal_type)
         current_ids = [plan.breakfast.recipe_id, plan.lunch.recipe_id, plan.dinner.recipe_id]
-        choice, old_rich, new_rich, facts = self._find_replacement(
+        choice, old_rich, new_rich, facts = self._replacement_in_time(
             session, meal_type, predicate, old_course.recipe_id,
             current_ids + self._standing_exclusions(session),
         )
@@ -859,7 +862,7 @@ class EditService:
             for dp in days for meal in dp.meals for plate in meal.plates
             if plate.recipe_id
         ]
-        choice, old_rich, new_rich, facts = self._find_replacement(
+        choice, old_rich, new_rich, facts = self._replacement_in_time(
             session, meal_type, predicate, old_course.recipe_id,
             in_plan + self._standing_exclusions(session),
         )
@@ -986,7 +989,7 @@ class EditService:
 
         old = target.get("recipe", {})
         all_ids = [str(e.get("recipe", {}).get("recipe_id", "")) for e in plan.entries]
-        choice, old_rich, new_rich, facts = self._find_replacement(
+        choice, old_rich, new_rich, facts = self._replacement_in_time(
             session, meal_type, predicate, str(old.get("recipe_id", "")),
             all_ids + self._standing_exclusions(session),
         )
