@@ -51,14 +51,18 @@ _TERMS = {
            "lactose_free": "laktózmentes", "dairy_free": "tejmentes", "high_protein": "fehérjedús",
            "low_fat": "zsírszegény", "high_fibre": "rostban gazdag", "low_calorie": "alacsony kalóriatartalmú",
            "low_sugar": "cukorszegény", "low_salt": "sószegény", "keto": "keto", "halal": "halal",
-           "kosher": "kóser", "lighter": "könnyebb"},
+           "kosher": "kóser", "lighter": "könnyebb", "quicker": "gyorsabb",
+           "more_protein": "több fehérje", "something_different": "valami más",
+           "different": "valami más"},
     "sl": {"omnivore": "vsejed", "vegetarian": "vegetarijansko", "vegan": "vegansko",
            "pescatarian": "peskatarijansko", "flexitarian": "fleksitarijansko",
            "mediterranean": "sredozemsko", "gluten_free": "brez glutena",
            "lactose_free": "brez laktoze", "dairy_free": "brez mlečnih izdelkov",
            "high_protein": "veliko beljakovin", "low_fat": "malo maščob", "high_fibre": "veliko vlaknin",
            "low_calorie": "malo kalorij", "low_sugar": "malo sladkorja", "low_salt": "malo soli",
-           "keto": "keto", "halal": "halal", "kosher": "košer", "lighter": "lažje"},
+           "keto": "keto", "halal": "halal", "kosher": "košer", "lighter": "lažje",
+           "quicker": "hitreje", "more_protein": "več beljakovin",
+           "something_different": "nekaj drugega", "different": "nekaj drugega"},
     "el": {"omnivore": "παμφάγο", "vegetarian": "χορτοφαγικό", "vegan": "vegan",
            "pescatarian": "πεσκεταριανό", "flexitarian": "ευέλικτο χορτοφαγικό",
            "mediterranean": "μεσογειακό", "gluten_free": "χωρίς γλουτένη",
@@ -66,7 +70,9 @@ _TERMS = {
            "high_protein": "πλούσιο σε πρωτεΐνη", "low_fat": "χαμηλά λιπαρά",
            "high_fibre": "πλούσιο σε φυτικές ίνες", "low_calorie": "λίγες θερμίδες",
            "low_sugar": "λίγη ζάχαρη", "low_salt": "λίγο αλάτι", "keto": "κέτο",
-           "halal": "χαλάλ", "kosher": "κοσέρ", "lighter": "πιο ελαφρύ"},
+           "halal": "χαλάλ", "kosher": "κοσέρ", "lighter": "πιο ελαφρύ",
+           "quicker": "πιο γρήγορο", "more_protein": "περισσότερη πρωτεΐνη",
+           "something_different": "κάτι διαφορετικό", "different": "κάτι διαφορετικό"},
 }
 
 # The sentences, by key. `{q:...}` is never used: titles are quoted by `_q`
@@ -121,6 +127,18 @@ _TEXT = {
         "hu": ". Lazítsak ezen a feltételen vagy egy másik megkötésen?",
         "sl": ". Naj omilim zahtevo ali kakšno drugo omejitev?",
         "el": ". Να χαλαρώσω την απαίτηση ή κάποιον άλλο περιορισμό;",
+    },
+    # The member's line for a swap chosen on the meal card: the card's own
+    # words ("Csere", "Zamenjaj"), then the slot and what was asked for.
+    "edit.request": {
+        "hu": "Csere: {where} — {directive}",
+        "sl": "Zamenjaj: {where} — {directive}",
+        "el": "Αλλαγή: {where} — {directive}",
+    },
+    "edit.out_of_time": {
+        "hu": "Nem találtam időben másik ételt ide: {where}, ezért megtartottam a mostanit. Próbáld újra egy kicsit később.",
+        "sl": "Pravočasno nisem našel zamenjave za: {where}, zato sem obdržal sedanji obrok. Poskusi znova čez trenutek.",
+        "el": "Δεν βρήκα εγκαίρως αντικατάσταση για: {where}, οπότε κράτησα το τωρινό γεύμα. Δοκίμασε ξανά σε λίγο.",
     },
     "edit.no_canvas": {
         "hu": "Még nincs terv — előbb kérj napi vagy heti tervet, utána tudok benne étkezéseket cserélni.",

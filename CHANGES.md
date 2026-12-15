@@ -2,6 +2,32 @@
 
 ---
 
+# Meal card Swap: the request in the reader's language, and a time limit
+
+> **Date:** 2026-12-15
+> **Branch:** fix/swap-language-timeout
+> No API change. `swap_meal` returns the same keys. One new optional setting,
+> `FOODCHAT_SWAP_BUDGET` (seconds, default 40).
+
+The Swap button's English sentence ("swap dinner for lighter") was stored as
+the member's own line, so a Hungarian or Slovenian conversation showed an
+English request nobody typed. And a swap had no time limit of its own: a model
+call (45 s, one retry) only to parse back arguments the tool already had, then
+RecipeWrangler's candidates and details at up to 60 s each, behind a gateway
+that answers 504 at 90 s.
+
+| What | Detail |
+|---|---|
+| `services/edit_service.py` → `EditService.process(…, command=, shown_as=, time_budget=)` | `command` skips the extractor; `shown_as` is the stored user line (`message` is still what is parsed and kept in the clarification state); `time_budget` bounds the RecipeWrangler calls. All three default to the old behaviour, so the chat path is unchanged. |
+| `services/edit_service.py` → `SWAP_BUDGET_SECONDS`, `_deadline`, `_bounded`, `_replacement_in_time` (new, wraps `_find_replacement`) | Each remote call gets the time left (none started with under 3 s left). Running out returns `facts["failure"] = "out_of_time"`; the meal is kept and `_failure_text` says so ("I couldn't find a replacement for the dinner in time, so I kept the meal you have."), in the reader's language too. |
+| `services/candidates_client.py` → `slot_candidates`, `fetch_details`; `services/plan_client.py` → `plan_meals`, `find_recipes` | Optional `timeout`. A caller that passes one gets `httpx.TimeoutException` instead of `[]` / `{}`. |
+| `tools/plan_tools.py` → `swap_meal`, `_swap_request_line` | Passes the structured command, the line in the reader's language ("Csere: vacsora — könnyebb"; English keeps "swap dinner for lighter") and the budget. |
+| `texts.py` | `edit.request`, `edit.out_of_time`; terms for `quicker`, `more protein`, `something different`. |
+
+Tests: `tests/test_swap_language_and_budget.py`.
+
+---
+
 # Household split meals, daily plans: part of the table gets its own dish
 
 > **Date:** 2026-11-27
