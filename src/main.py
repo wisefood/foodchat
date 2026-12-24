@@ -118,6 +118,15 @@ async def lifespan(app: FastAPI):
         target=_seed_prompts, name="langfuse-prompt-sync", daemon=True
     ).start()
 
+    # Chat retention (FOODCHAT_RETENTION_DAYS; off by default). A daemon
+    # thread: deleting old conversations must never delay or fail a boot.
+    try:
+        import retention
+
+        retention.start_sweeper()
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("Chat retention not started: %s", exc)
+
     # Optional: size anyio's worker pool, which every sync handler shares
     # (40 by default). Turn admission (services.admission) already keeps the
     # long-running turns to a fraction of it; raise this together with

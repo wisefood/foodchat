@@ -55,9 +55,11 @@ def get_message_context(
 ):
     """The rated message and the turns either side of it.
 
-    404 when the message is gone. Chat sessions are pruned and a complaint
-    outlives the conversation it was about, so this is an ordinary outcome the
-    console renders as "the exchange is no longer stored" — not an error.
+    404 when the message is gone. Members delete conversations, chat
+    retention (FOODCHAT_RETENTION_DAYS, when configured) prunes old ones, and
+    a complaint outlives the conversation it was about, so this is an ordinary
+    outcome the console renders as "the exchange is no longer stored" — not
+    an error.
     """
     context = CHAT_REVIEW_SERVICE.message_context(message_id, window=window)
     if context is None:
@@ -82,8 +84,9 @@ def get_plan_summary(plan_id: str):
 def get_session_transcript(session_id: str):
     """One conversation, turn by turn, with its plans and what each was asked for.
 
-    404 when the conversation is gone: members delete conversations and
-    sessions are pruned, and the console says so rather than erroring.
+    404 when the conversation is gone: members delete conversations and,
+    where retention is configured, old ones are pruned; the console says so
+    rather than erroring.
     """
     transcript = CHAT_REVIEW_SERVICE.transcript(session_id)
     if transcript is None:
