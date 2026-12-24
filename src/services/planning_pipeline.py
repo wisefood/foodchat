@@ -284,7 +284,7 @@ class PlanningPipeline:
             candidates = pantry_service.merge_pantry_pool(
                 candidates, pantry_pools, pantry, CANDIDATE_LIMIT,
             )
-            logger.info("Pantry boost applied for: %s", ", ".join(pantry))
+            logger.info("Pantry boost applied for %d item(s)", len(pantry))
 
         for slot, anchor in pinned.items():
             candidates[slot] = [anchor]

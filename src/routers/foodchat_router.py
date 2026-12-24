@@ -957,7 +957,9 @@ def unified_chat(session_id: str, request: ChatRequest):
     # the 404, not a "busy" or a rate limit that would confirm it exists.
     _require_session(session_id, request.member_id)
 
-    logger.info("[%s] /chat from member %s: %.120s", session_id, request.member_id, request.content)
+    # The length, never the text: messages carry allergies, conditions and
+    # children's names, and logs sit outside the erasure path (FC-9).
+    logger.info("[%s] /chat (%d chars)", session_id, len(request.content))
     with _turn_admission(session_id, request.member_id):
         try:
             turn = orch_svc.process(session_id, request.member_id, request.content)
@@ -1490,7 +1492,7 @@ def set_diners(session_id: str, request: SetDinersRequest):
 
         session.user_profile = profile
         services.session_service.persist_profile(session_id)
-    logger.info("[%s] Diners set: %s", session_id, names)
+    logger.info("[%s] Diners set: %d", session_id, len(names))
     return DinersResponse(
         cooking_for=profile["cooking_for"], cooking_for_names=names,
         unavailable=[
@@ -1646,7 +1648,7 @@ def set_pantry(session_id: str, request: PantryRequest):
             pantry_remove=tuple(i for i in current if i not in wanted),
         )
 
-    logger.info("[%s] Pantry set to %s", session_id, list(wanted))
+    logger.info("[%s] Pantry set: %d item(s)", session_id, len(wanted))
     return _state_response(session_id, replace)
 
 
@@ -1663,7 +1665,7 @@ def add_pantry_items(session_id: str, request: PantryRequest):
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="No usable pantry items provided",
         )
-    logger.info("[%s] Pantry += %s", session_id, list(items))
+    logger.info("[%s] Pantry += %d item(s)", session_id, len(items))
     return _state_response(session_id, PlanningStateDelta(pantry_add=items))
 
 
@@ -1679,7 +1681,7 @@ def remove_pantry_item(
 
     _require_session(session_id, member_id)
     names = pantry_service.normalize_items([item])
-    logger.info("[%s] Pantry -= %s", session_id, list(names))
+    logger.info("[%s] Pantry -= %d item(s)", session_id, len(names))
     return _state_response(session_id, PlanningStateDelta(pantry_remove=names))
 
 
@@ -1924,8 +1926,17 @@ def invoke_tool(tool_name: str, request: ToolInvokeRequest):
 
 def _run_tool(tools, tool_name: str, arguments: dict) -> dict:
     """Invoke one tool and map its outcome onto HTTP."""
+    import pii
+
+    # A directive or note is the member's own words; with PII_REDACTION on,
+    # they are redacted wherever a model prompt quotes them (FC-10).
+    member_words = [
+        value for key, value in arguments.items()
+        if key != "session_id" and isinstance(value, str)
+    ]
     try:
-        result = tools.invoke(tool_name, arguments)
+        with pii.member_text(*member_words):
+            result = tools.invoke(tool_name, arguments)
     except MessageLimitReached as exc:
         raise _message_limit(f"/tools/{tool_name}", str(arguments.get("session_id") or "-"), exc) from None
     except tools.ToolError as exc:

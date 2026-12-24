@@ -37,7 +37,9 @@ from __future__ import annotations
 import logging
 import os
 import re
-from typing import Dict, List, Optional, Tuple
+from contextlib import contextmanager
+from contextvars import ContextVar
+from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 logger = logging.getLogger(__name__)
 
@@ -228,3 +230,90 @@ def names_detected() -> bool:
     zero that looks like a clean result.
     """
     return _ner() is not None
+
+
+
+# --------------------------------------------------------------------------- #
+# Before a model sees it: member-authored text only (FC-10)
+# --------------------------------------------------------------------------- #
+#
+# This module promised redaction "before a model sees it" and nothing on the
+# model path called it: its only caller was the research export. Wiring it in
+# naively — redacting every message sent to Groq — would also rewrite FoodChat's
+# own prompts, which carry calorie lists ("1200 1500 1800" reads as a phone
+# number), recipe data and quantities ("2000 Calories" reads as a postcode).
+#
+# So the redaction is aimed: each turn records the text the MEMBER wrote (the
+# message, their earlier messages, a tool's directive), and only occurrences
+# of those strings inside an outgoing prompt are replaced with their redacted
+# form. FoodChat's own text is never touched. Still gated by PII_REDACTION, so
+# turning it on stays the deployment's decision (it can cost answer quality:
+# a delivery address the member typed is no longer visible to the model).
+
+_MEMBER_TEXTS: ContextVar[Tuple[str, ...]] = ContextVar("pii_member_texts", default=())
+
+#: Shorter strings are not worth matching: nothing identifying fits in them,
+#: and they would match inside unrelated prompt text.
+_MIN_MEMBER_TEXT = 6
+
+
+def _active() -> bool:
+    return ENABLED
+
+
+@contextmanager
+def member_text(*texts: Optional[str]):
+    """Scope for one turn: what the member wrote, for `redact_member_text`."""
+    token = _MEMBER_TEXTS.set(_MEMBER_TEXTS.get())
+    try:
+        note_member_texts(texts)
+        yield
+    finally:
+        _MEMBER_TEXTS.reset(token)
+
+
+def note_member_texts(texts: Iterable[Optional[str]]) -> None:
+    """Add member-authored strings to the current scope (no-op when off)."""
+    if not _active():
+        return
+    current = set(_MEMBER_TEXTS.get())
+    for text in texts or ():
+        if isinstance(text, str) and len(text.strip()) >= _MIN_MEMBER_TEXT:
+            current.add(text)
+    _MEMBER_TEXTS.set(tuple(current))
+
+
+def redact_member_text(content: Any) -> Any:
+    """`content` with every member-authored span replaced by its redaction.
+
+    Anything that is not a string, and any text the member did not write,
+    passes through unchanged.
+    """
+    if not _active() or not isinstance(content, str) or not content:
+        return content
+    for text in sorted(_MEMBER_TEXTS.get(), key=len, reverse=True):
+        if text not in content:
+            continue
+        cleaned, found = redact(text)
+        if found and cleaned and cleaned != text:
+            content = content.replace(text, cleaned)
+    return content
+
+
+def redact_messages(messages: Any) -> Any:
+    """A list of chat messages with member-authored spans redacted.
+
+    Messages are copied, never mutated: the same objects may be stored or
+    replayed elsewhere. Anything that is not a list of messages is returned
+    as it is.
+    """
+    if not _active() or not _MEMBER_TEXTS.get() or not isinstance(messages, list):
+        return messages
+    out = []
+    for message in messages:
+        content = getattr(message, "content", None)
+        cleaned = redact_member_text(content)
+        if cleaned is not content and cleaned != content and hasattr(message, "model_copy"):
+            message = message.model_copy(update={"content": cleaned})
+        out.append(message)
+    return out

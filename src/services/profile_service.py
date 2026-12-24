@@ -160,11 +160,13 @@ class ProfileService:
                 # everybody. Regional guidelines were applied, and an Irish
                 # household and a Hungarian one were judged by the same rules.
                 self._attach_context(client, member, profile)
+            # Counts only: diets and allergies are health data, and the log is
+            # kept outside the erasure path (FC-9).
             logger.info(
-                "Profile fetched for member %s — diet=%s allergies=%s food_likes=%d food_dislikes=%d.",
+                "Profile fetched for member %s — diet=%d allergies=%d food_likes=%d food_dislikes=%d.",
                 member_id,
-                profile.get("diet"),
-                profile.get("allergies"),
+                len(profile.get("diet") or []),
+                len(profile.get("allergies") or []),
                 len(profile.get("food_likes", [])),
                 len(profile.get("food_dislikes", [])),
             )
@@ -380,10 +382,7 @@ class ProfileService:
                     return False
 
                 if not changed:
-                    logger.info(
-                        "Memory %s=%r already set for member %s — no-op",
-                        kind, value_norm, member_id,
-                    )
+                    logger.info("Memory %s already set for member %s — no-op", kind, member_id)
                     return False
 
                 # Provenance: who learned what, where, when. Reached only when a
@@ -403,7 +402,9 @@ class ProfileService:
                 props["memory_log"] = log
                 profile.properties = props
 
-            logger.info("Memory applied for member %s: %s=%r", member_id, kind, value_norm)
+            # The kind at INFO; the value (an allergy, a diet) only at DEBUG.
+            logger.info("Memory applied for member %s: %s", member_id, kind)
+            logger.debug("Memory value applied: %s=%r", kind, value_norm)
             return True
         except Exception as e:
             logger.error("Failed to apply memory for member %s: %s", member_id, e, exc_info=True)

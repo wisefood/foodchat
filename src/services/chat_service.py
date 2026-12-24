@@ -532,9 +532,10 @@ class ChatService:
         """
         self.session_service.clear_clarification_state(session_id)
         words = (member_words or final_query or "").strip() or final_query
-        logger.info("[%s] Generating plan (query=%.120s)", session_id, final_query)
+        logger.info("[%s] Generating plan (query: %d chars)", session_id, len(final_query or ""))
+        logger.debug("[%s] Plan query: %.120s", session_id, final_query)
         if words != final_query:
-            logger.info("[%s] Member's words: %.120s", session_id, words)
+            logger.debug("[%s] Member's words: %.120s", session_id, words)
 
         # Anchor pins ride in the profile snapshot (see process_plan_request);
         # pop the transient keys so they never leak into grader prompts.

@@ -236,5 +236,7 @@ def invoke(name: str, arguments: Optional[dict] = None) -> dict:
             f"Available: {', '.join(sorted(_REGISTRY))}."
         )
     args = _validate(tool_, arguments or {})
-    logger.info("tool %s(%s)", name, ", ".join(f"{k}={v!r}" for k, v in args.items()))
+    # Argument NAMES only. `directive`, `note` and `title` are the member's
+    # own words ("something my son with the nut allergy can eat") (FC-9).
+    logger.info("tool %s(%s)", name, ", ".join(sorted(args)))
     return tool_.handler(**args)

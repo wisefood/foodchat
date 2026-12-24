@@ -165,10 +165,11 @@ class MemoryService:
                 break
 
         if suggestions:
+            # Kinds only: a suggestion's value can be an allergy hint (FC-9).
             logger.info(
                 "[%s] %d memory suggestion(s): %s",
                 session.session_id, len(suggestions),
-                [(s["kind"], s["value"]) for s in suggestions],
+                [s["kind"] for s in suggestions],
             )
         return suggestions
 

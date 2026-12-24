@@ -355,5 +355,6 @@ class ClarificationManager:
             )),
         ], config=build_trace_config(run_name="query_reformulate", tags=["clarify"]))
         final_query = json.loads(response.content)["reformulated_query"]
-        logger.info("Reformulated query: %s", final_query)
+        logger.info("Reformulated query (%d chars)", len(final_query or ""))
+        logger.debug("Reformulated query: %s", final_query)
         return final_query
