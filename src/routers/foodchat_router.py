@@ -2032,6 +2032,11 @@ async def readiness_check(response: Response):
         "refusing": "missing",
     }[auth.mode()]
 
+    # Reported, never fatal: where prompt text comes from. Turns never wait
+    # on Langfuse, so an unreachable one costs UI edits, not answers.
+    from prompts import prompt_source
+
+    checks["prompts"] = prompt_source()
     # Reported, never fatal: how busy the turn admission is right now.
     load = admission.TURNS.in_flight()
     checks["turns_in_flight"] = f"{load['turns']}/{load['limit'] or 'unbounded'}"

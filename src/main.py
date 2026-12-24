@@ -106,6 +106,13 @@ async def lifespan(app: FastAPI):
                 logger.info("Langfuse prompt sync: %s", result)
         except Exception as exc:  # observability must never break the app
             logger.warning("Langfuse prompt sync failed: %s", exc)
+        # Then fetch the live text once, here in the background, so turns
+        # compile with it from the start without ever waiting on Langfuse.
+        try:
+            from prompts import warm_prompts
+            warm_prompts()
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Langfuse prompt warm-up failed: %s", exc)
 
     threading.Thread(
         target=_seed_prompts, name="langfuse-prompt-sync", daemon=True
