@@ -171,7 +171,9 @@ class SessionService:
         if session is None:
             return None
 
-        if member_id and session.member_id != member_id:
+        # `is not None`, not truthiness: an empty member id is a claim to be
+        # nobody, and it used to skip this check and read anyone's session.
+        if member_id is not None and session.member_id != member_id:
             logger.warning(
                 "Session %s belongs to %s, not %s — access denied",
                 session_id, session.member_id, member_id,

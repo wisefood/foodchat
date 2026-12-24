@@ -150,13 +150,22 @@ app.add_middleware(obs_context.RequestContextMiddleware)
 # inherits it.
 app.add_middleware(reply_language.ReplyLanguageMiddleware)
 
-if auth.enforcing():
+if auth.mode() == "enforced":
     logger.info("Member assertions ENFORCED (FOODCHAT_ASSERTION_SECRET is set).")
-else:
+elif auth.mode() == "unsigned":
     logger.warning(
-        "FOODCHAT_ASSERTION_SECRET is not set: FoodChat will accept any "
-        "member_id it is given. Anything that can reach this port can act as "
-        "any member. Set the same secret here and on the gateway to close it."
+        "FOODCHAT_ALLOW_UNSIGNED is on and FOODCHAT_ASSERTION_SECRET is not set: "
+        "FoodChat will accept any member_id it is given. Local development "
+        "only: anything that can reach this port can act as any member."
+    )
+else:
+    # Fail closed. This line used to be a warning followed by serving every
+    # request unverified, which is how production ran without the secret.
+    logger.error(
+        "FOODCHAT_ASSERTION_SECRET is not set: every member-scoped request will "
+        "be REFUSED (503) and /foodchat/ready reports not ready. Set the same "
+        "secret here and on the gateway, or FOODCHAT_ALLOW_UNSIGNED=1 for local "
+        "development only."
     )
 
 app.include_router(foodchat_router.router)

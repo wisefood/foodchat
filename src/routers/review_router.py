@@ -11,8 +11,11 @@ here, under their own prefix, with the asymmetry stated out loud.
 records the read as expert activity, and is the only route into this service
 from outside the cluster. That is the same arrangement FoodScholar's Q&A review
 endpoints already use; this router does not invent a posture, it matches one.
-Where assertions are configured, the gateway signs these reads as the
-reviewer (`auth.REVIEWER`) and every route here requires exactly that.
+The gateway signs these reads as the reviewer (`auth.REVIEWER`) and every
+route here requires exactly that. Without the shared secret nothing can prove
+the gateway made the read, so these routes refuse (503) rather than open the
+whole corpus to anything that can reach the port — unless local development
+opted out with FOODCHAT_ALLOW_UNSIGNED.
 """
 
 import logging
@@ -29,6 +32,10 @@ def _reviewer_only() -> None:
     """The gateway signs review reads as the reviewer; nothing else gets in."""
     try:
         auth.check_reviewer()
+    except auth.AssertionsUnconfigured as exc:
+        # No secret: nothing can prove the gateway made this read, and these
+        # routes walk every member's conversations by sequential message id.
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
     except auth.AssertionError_ as exc:
         raise HTTPException(status_code=401, detail=str(exc)) from exc
 

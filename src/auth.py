@@ -23,13 +23,19 @@ member_id in the request MATCHES the asserted one — which is the actual
 isolation guarantee: reaching the port is no longer enough to act as someone
 else.
 
-**Enabling it is setting the secret.** There is deliberately no separate on/off
-flag: a security control with its own feature flag is a security control that
-ships disabled and stays that way. With `FOODCHAT_ASSERTION_SECRET` set on both
-sides, assertions are required; without it, FoodChat logs a loud warning at
-boot and behaves exactly as it did before, so the two services can be deployed
-in either order without an outage. The rollout is: deploy the gateway (sending
-the header is harmless to a FoodChat that ignores it), then set the secret here.
+**Production fails closed.** With `FOODCHAT_ASSERTION_SECRET` set on both
+sides, assertions are required. Without it, FoodChat used to log a warning and
+accept any member_id — and that is exactly how it ran in production for weeks,
+because a warning is not an outage and nobody reads boot logs. So an unset
+secret now REFUSES every member-scoped request with a 503 (and `/ready` reports
+the pod as not ready, so a rollout without the secret stalls instead of
+replacing a working pod). The old behaviour is still available for local
+development, behind an explicit opt-in that says what it does:
+`FOODCHAT_ALLOW_UNSIGNED=1`. Never set it in a deployment.
+
+The rollout is therefore: create the secret, restart the gateway so it starts
+signing (sending the header is harmless to a FoodChat that is not checking
+yet), then deploy FoodChat.
 
 Replay is bounded by the expiry rather than by a nonce store: the assertion
 carries no authority beyond "act as this member for the next few minutes", the
@@ -85,6 +91,47 @@ def secret() -> Optional[str]:
 def enforcing() -> bool:
     """Whether a valid assertion is required on member-scoped requests."""
     return secret() is not None
+
+
+_TRUTHY = ("1", "true", "yes", "on")
+
+
+def allow_unsigned() -> bool:
+    """Whether a missing secret means "trust the member_id" (local dev only).
+
+    Off unless asked for, and asked for by name. Read on every call rather
+    than once at import so a test or an operator can flip it without a
+    restart being the thing that decides what runs.
+    """
+    return (os.getenv("FOODCHAT_ALLOW_UNSIGNED") or "").strip().lower() in _TRUTHY
+
+
+def mode() -> str:
+    """How member identity is decided right now.
+
+    ``enforced``  the secret is set: a valid gateway assertion is required.
+    ``unsigned``  no secret, but FOODCHAT_ALLOW_UNSIGNED is on: member_id is
+                  taken as given (local development only).
+    ``refusing``  no secret and no opt-in: member-scoped requests get a 503.
+    """
+    if enforcing():
+        return "enforced"
+    if allow_unsigned():
+        return "unsigned"
+    return "refusing"
+
+
+class AssertionsUnconfigured(Exception):
+    """FoodChat cannot tell who is calling, so it will not act for anyone.
+
+    Separate from `AssertionError_` because the answer is a 503 (the service
+    is misconfigured), not a 401 (the caller is not who they claim).
+    """
+
+
+#: What a caller is told. Deliberately says nothing about which variable is
+#: missing — that goes to the log, where an operator reads it.
+UNCONFIGURED_DETAIL = "FoodChat is not configured to verify callers yet"
 
 
 def sign(member_id: str, *, ttl: int = DEFAULT_TTL_SECONDS,
@@ -161,10 +208,11 @@ def check_member(member_id: str) -> None:
     enters the decision, and a check placed anywhere else is a check some future
     route will be written around.
 
-    A no-op when assertions are not configured, which is what keeps the
-    deployment order free.
+    Without a secret this refuses (`AssertionsUnconfigured`, a 503), unless
+    local development opted out with FOODCHAT_ALLOW_UNSIGNED.
     """
     if not enforcing():
+        _unconfigured_or_allowed()
         return
     vouched = asserted_member()
     if vouched is None or vouched != member_id:
@@ -186,13 +234,48 @@ def check_reviewer() -> None:
     The review routes read conversations and plans no caller owns, so the
     member check cannot guard them. Before this, any member's assertion opened
     them — and a deployment that enforced assertions refused the gateway's own
-    review reads, which named no member at all. A no-op when assertions are
-    not configured, like `check_member`.
+    review reads, which named no member at all. Refuses without a secret,
+    like `check_member` — the review routes read every member's
+    conversations by sequential id, so they are the last place to fail open.
     """
     if not enforcing():
+        _unconfigured_or_allowed()
         return
     if asserted_member() != REVIEWER:
         raise AssertionError_("Review reads need the gateway's reviewer assertion")
+
+
+def _unconfigured_or_allowed() -> None:
+    """The no-secret branch: allowed only by the explicit dev opt-in."""
+    if allow_unsigned():
+        return
+    _log_unconfigured()
+    raise AssertionsUnconfigured(UNCONFIGURED_DETAIL)
+
+
+# One loud line per minute rather than one per request: a misconfigured pod
+# under traffic would otherwise drown every other log line in the same words.
+_UNCONFIGURED_LOG_EVERY = 60.0
+_unconfigured_logged_at = 0.0
+_unconfigured_suppressed = 0
+
+
+def _log_unconfigured(method: str = "", path: str = "") -> None:
+    global _unconfigured_logged_at, _unconfigured_suppressed
+    now = time.monotonic()
+    if _unconfigured_logged_at and now - _unconfigured_logged_at < _UNCONFIGURED_LOG_EVERY:
+        _unconfigured_suppressed += 1
+        return
+    suppressed, _unconfigured_suppressed = _unconfigured_suppressed, 0
+    _unconfigured_logged_at = now
+    logger.error(
+        "Refused %s %s with 503: FOODCHAT_ASSERTION_SECRET is not set, so FoodChat "
+        "cannot verify which member is calling. Set the same secret here and on "
+        "the gateway (production), or FOODCHAT_ALLOW_UNSIGNED=1 for local "
+        "development only.%s",
+        method or "a", path or "member-scoped request",
+        f" ({suppressed} more refused since the last line)" if suppressed else "",
+    )
 
 
 async def assertion_middleware(request, call_next):
@@ -207,14 +290,21 @@ async def assertion_middleware(request, call_next):
     from fastapi.responses import JSONResponse
 
     set_asserted_member(None)
-    if enforcing() and not _is_open_path(request.url.path):
-        try:
-            set_asserted_member(verify(request.headers.get(HEADER)))
-        except AssertionError_ as exc:
-            logger.warning(
-                "Rejected %s %s: %s", request.method, request.url.path, exc,
+    if not _is_open_path(request.url.path):
+        if enforcing():
+            try:
+                set_asserted_member(verify(request.headers.get(HEADER)))
+            except AssertionError_ as exc:
+                logger.warning(
+                    "Rejected %s %s: %s", request.method, request.url.path, exc,
+                )
+                return JSONResponse(status_code=401, content={"detail": str(exc)})
+        elif not allow_unsigned():
+            # Fail closed: no secret means no way to know who is calling.
+            _log_unconfigured(request.method, request.url.path)
+            return JSONResponse(
+                status_code=503, content={"detail": UNCONFIGURED_DETAIL},
             )
-            return JSONResponse(status_code=401, content={"detail": str(exc)})
     return await call_next(request)
 
 
