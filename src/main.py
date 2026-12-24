@@ -29,6 +29,7 @@ load_dotenv()
 from fastapi import FastAPI  # noqa: E402 — must follow load_dotenv()
 
 import auth  # noqa: E402
+import forwarded_identity  # noqa: E402
 import reply_language  # noqa: E402
 from db import init_db  # noqa: E402
 from routers import foodchat_router, review_router  # noqa: E402
@@ -179,6 +180,11 @@ app.add_middleware(obs_context.RequestContextMiddleware)
 # text written for them. Outermost, so the assertion middleware's child task
 # inherits it.
 app.add_middleware(reply_language.ReplyLanguageMiddleware)
+
+# The gateway's FoodScholar-audience identity assertion, relayed verbatim on
+# FoodScholar calls made for THIS request only (never cached or logged).
+# Outermost for the same reason as the language.
+app.add_middleware(forwarded_identity.ForwardedIdentityMiddleware)
 
 if auth.mode() == "enforced":
     logger.info("Member assertions ENFORCED (FOODCHAT_ASSERTION_SECRET is set).")

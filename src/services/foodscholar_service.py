@@ -99,11 +99,21 @@ class FoodScholarClient:
         # same id carries the user. That join is how a nutrition question asked
         # inside a chat turn gets attributed, without giving this service an
         # identity it has no business holding.
+        #
+        # When the gateway sent one, its FoodScholar-audience identity
+        # assertion goes along verbatim (see `forwarded_identity`): FoodScholar
+        # can then verify who is asking without FoodChat holding its key.
+        import forwarded_identity
+
+        headers = {
+            **obs_context.outbound_headers(),
+            **forwarded_identity.foodscholar_headers(),
+        }
         with httpx.Client(timeout=FOODSCHOLAR_TIMEOUT) as client:
             response = client.post(
                 f"{self.base_url}/api/v1/qa/ask",
                 json=payload,
-                headers=obs_context.outbound_headers(),
+                headers=headers,
             )
             response.raise_for_status()
             return response.json()
