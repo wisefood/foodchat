@@ -52,6 +52,7 @@ from services import plan_parameters
 from services.candidates_client import MEAL_SLOTS
 from services.orchestrator_service import SessionAccessError
 from services.profile_service import DinerNotInHousehold
+from services.session_service import MessageLimitReached
 
 logger = logging.getLogger(__name__)
 
@@ -599,6 +600,34 @@ def _require_orchestrator_service():
     return services.orchestrator_service
 
 
+#: What a member is told when something breaks on our side. The exception
+#: text stays in the log: SQLAlchemy, psycopg2, httpx and Groq messages carry
+#: internal hostnames, ports, SQL with bound parameters and provider details,
+#: and the gateway forwarded `detail` straight to the browser.
+SERVER_ERROR_DETAIL = "Something went wrong on our side. Please try again in a moment."
+
+#: Same message for every lookup or ownership failure, so the response never
+#: says which one it was (and never echoes the session id back).
+NOT_FOUND_DETAIL = "Session not found or access denied"
+
+
+def _server_error(where: str, session_id: Optional[str], exc: BaseException) -> HTTPException:
+    """Log the real error with its stack; hand the caller a generic one.
+
+    The request id is the bridge: it is in every log line for this request
+    and in the gateway's, so a member quoting it finds the stack.
+    """
+    logger.error("[%s] %s 500: %s", session_id or "-", where, exc, exc_info=True)
+    request_id = obs_context.get_request_id()
+    detail = SERVER_ERROR_DETAIL + (f" (reference {request_id})" if request_id else "")
+    return HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail=detail)
+
+
+def _message_limit(where: str, session_id: str, exc: MessageLimitReached) -> HTTPException:
+    logger.warning("[%s] %s 429: message limit (%d)", session_id, where, exc.limit)
+    return HTTPException(status_code=status.HTTP_429_TOO_MANY_REQUESTS, detail=str(exc))
+
+
 def _require_member(member_id: str) -> str:
     """Refuse a request that claims to be someone the gateway did not vouch for.
 
@@ -686,10 +715,7 @@ def create_session(request: CreateSessionRequest):
     except DinerNotInHousehold as e:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(e))
     except Exception as e:
-        logger.error("Failed to create session for member %s: %s", request.member_id, e, exc_info=True)
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail=str(e)
-        )
+        raise _server_error("create_session", None, e) from None
 
 
 @router.get("/sessions/{session_id}", response_model=SessionResponse)
@@ -877,13 +903,12 @@ def unified_chat(session_id: str, request: ChatRequest):
         # ONLY a lookup/ownership failure is a 404 — a ValueError raised deep
         # in the planning stack is a server error, not a missing session.
         logger.warning("[%s] /chat 404: %s", session_id, e)
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(e))
-    except RuntimeError as e:
-        logger.warning("[%s] /chat 429 (message limit): %s", session_id, e)
-        raise HTTPException(status_code=status.HTTP_429_TOO_MANY_REQUESTS, detail=str(e))
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=NOT_FOUND_DETAIL)
+    except MessageLimitReached as e:
+        # Only the real cap. Any other RuntimeError is a server error.
+        raise _message_limit("/chat", session_id, e) from None
     except Exception as e:
-        logger.error("[%s] /chat 500: %s", session_id, e, exc_info=True)
-        raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail=str(e))
+        raise _server_error("/chat", session_id, e) from None
 
     return _finalize_turn(session_id, turn)
 
@@ -1018,10 +1043,11 @@ def compose_plan(session_id: str, request: ComposeRequest):
         )
     except SessionAccessError as e:
         logger.warning("[%s] /compose 404: %s", session_id, e)
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(e))
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=NOT_FOUND_DETAIL)
+    except MessageLimitReached as e:
+        raise _message_limit("/compose", session_id, e) from None
     except Exception as e:
-        logger.error("[%s] /compose 500: %s", session_id, e, exc_info=True)
-        raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail=str(e))
+        raise _server_error("/compose", session_id, e) from None
 
     return _finalize_turn(session_id, turn)
 
@@ -1059,13 +1085,11 @@ def score_plan(session_id: str, request: ScorePlanRequest):
         )
     except SessionAccessError as e:
         logger.warning("[%s] /score-plan 404: %s", session_id, e)
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(e))
-    except RuntimeError as e:
-        logger.warning("[%s] /score-plan 429 (message limit): %s", session_id, e)
-        raise HTTPException(status_code=status.HTTP_429_TOO_MANY_REQUESTS, detail=str(e))
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=NOT_FOUND_DETAIL)
+    except MessageLimitReached as e:
+        raise _message_limit("/score-plan", session_id, e) from None
     except Exception as e:
-        logger.error("[%s] /score-plan 500: %s", session_id, e, exc_info=True)
-        raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail=str(e))
+        raise _server_error("/score-plan", session_id, e) from None
 
     return _finalize_turn(session_id, turn)
 
@@ -1102,10 +1126,11 @@ def apply_plan_parameters(session_id: str, request: PlanParametersRequest):
         )
     except SessionAccessError as e:
         logger.warning("[%s] /plan-parameters 404: %s", session_id, e)
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(e))
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=NOT_FOUND_DETAIL)
+    except MessageLimitReached as e:
+        raise _message_limit("/plan-parameters", session_id, e) from None
     except Exception as e:
-        logger.error("[%s] /plan-parameters 500: %s", session_id, e, exc_info=True)
-        raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail=str(e))
+        raise _server_error("/plan-parameters", session_id, e) from None
 
     return _finalize_turn(session_id, turn)
 
@@ -1353,7 +1378,13 @@ def decide_memory(session_id: str, request: MemoryDecisionRequest):
             session, request.suggestion.model_dump(), request.decision
         )
     except ValueError as e:
-        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(e))
+        # The payload failed re-validation. A fixed sentence: a ValueError from
+        # deeper down (a lookup, a parse) can carry ids and internals.
+        logger.warning("[%s] Memory decision refused: %s", session_id, e)
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="Invalid memory suggestion payload",
+        )
     return MemoryDecisionResponse(applied=applied)
 
 
@@ -1685,10 +1716,11 @@ def replan(session_id: str, request: RegenerateRequest):
         )
     except SessionAccessError as e:
         logger.warning("[%s] /replan 404: %s", session_id, e)
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(e))
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=NOT_FOUND_DETAIL)
+    except MessageLimitReached as e:
+        raise _message_limit("/replan", session_id, e) from None
     except Exception as e:
-        logger.error("[%s] /replan 500: %s", session_id, e, exc_info=True)
-        raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail=str(e))
+        raise _server_error("/replan", session_id, e) from None
 
     return _finalize_turn(session_id, turn)
 

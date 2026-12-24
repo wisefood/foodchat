@@ -67,6 +67,23 @@ def _aware(value):
 logger = logging.getLogger(__name__)
 
 
+class MessageLimitReached(RuntimeError):
+    """The conversation hit its message cap. The ONLY thing that is a 429.
+
+    The routers used to map every RuntimeError to "429 message limit", so an
+    httpx, anyio or LangChain RuntimeError from deep in a turn reached the
+    member as a fake rate limit. Subclassing RuntimeError keeps every existing
+    `except RuntimeError` that relied on the old type working.
+    """
+
+    def __init__(self, limit: int):
+        self.limit = int(limit)
+        super().__init__(
+            f"This conversation has reached the {self.limit}-message limit. "
+            "Please start a new session to continue."
+        )
+
+
 def _report_plan_generated(
     session_id: str,
     plan_id: str,
@@ -391,9 +408,7 @@ class SessionService:
             raise ValueError(f"Session {session_id} not found")
 
         if session.is_at_message_limit:
-            raise RuntimeError(
-                f"Session {session_id} has reached the {session.max_messages}-message limit."
-            )
+            raise MessageLimitReached(session.max_messages)
 
         message = Message(role=role, content=content, intent=intent, plan_id=plan_id,
                           attribution=attribution, plan_score=plan_score)
