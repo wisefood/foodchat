@@ -1940,19 +1940,20 @@ def invoke_tool(tool_name: str, request: ToolInvokeRequest):
     # stay as cheap as the GET routes.
     heavy = declared is not None and (declared.mutates or declared.uses_model)
     if heavy and takes_session:
-        with _session_write(session_id), \
-                _turn_admission(session_id, request.member_id, guard_held=True), \
-                turn_budget.start():
+        with _session_write(session_id):
             # The conversation's message cap binds the tools too. swap_meal
             # writes messages and used to hit the cap as a 500 halfway through;
-            # replace_day writes none and ignored it entirely (FC-4).
+            # replace_day writes none and ignored it entirely (FC-4). Checked
+            # before admission, so a refused call costs no daily allowance.
             session = services.session_service.get_session(session_id)
             if session is not None and session.is_at_message_limit:
                 raise _message_limit(
                     f"/tools/{tool_name}", session_id,
                     MessageLimitReached(session.max_messages),
                 )
-            return _run_tool(tools, tool_name, arguments)
+            with _turn_admission(session_id, request.member_id, guard_held=True), \
+                    turn_budget.start():
+                return _run_tool(tools, tool_name, arguments)
     if heavy:
         with _turn_admission("-", request.member_id, guard_held=True), turn_budget.start():
             return _run_tool(tools, tool_name, arguments)
