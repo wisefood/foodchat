@@ -19,6 +19,8 @@ fallback (``RECIPE_SOURCE`` switch) that is no longer deployed anywhere.
 import logging
 import os
 import re
+import threading
+import time
 from typing import Optional
 
 import httpx
@@ -460,27 +462,72 @@ class RecipeCandidatesClient:
     # Vocabulary cache. RecipeWrangler owns these lists and they change when the
     # corpus is re-annotated, so hardcoding them here would drift silently — a
     # cuisine added upstream would keep being sent as an ingredient forever.
+    #
+    # `_vocab_cache` is the value; `_vocab_expires_at` (monotonic) says when to
+    # ask again. None means "no expiry", which is what a value set by hand (the
+    # tests) gets.
     _vocab_cache: Optional[dict] = None
+    _vocab_expires_at: Optional[float] = None
+    _vocab_backoff: float = 0.0
+    _vocab_lock = threading.Lock()
+
+    #: A good vocabulary is re-read hourly: it changes when the corpus is
+    #: re-annotated, and a restart should not be the only way to pick that up.
+    VOCAB_TTL_SECONDS = float(os.getenv("RECIPEWRANGLER_VOCAB_TTL", "3600"))
+    #: After a failure: retry after 30 s, doubling to 10 min while it keeps failing.
+    VOCAB_RETRY_START_SECONDS = 30.0
+    VOCAB_RETRY_MAX_SECONDS = 600.0
 
     def vocabularies(self) -> dict:
         """Closed vocabularies from RecipeWrangler's tool manifest.
 
-        Cached for the process lifetime. Failure returns an empty dict rather
-        than raising: every caller degrades to "treat nothing as a cuisine",
-        which is exactly the behaviour that existed before this was added.
+        Failure returns an empty dict rather than raising: every caller
+        degrades to "treat nothing as a cuisine", which is exactly the
+        behaviour that existed before this was added.
+
+        What used to be cached for the life of the process was whatever the
+        FIRST call got — including the `{}` of a failed one. One RecipeWrangler
+        blip at first use (a deploy, a slow start after a FoodChat reboot)
+        disabled facet filtering for every member until FoodChat restarted:
+        `/facets` answered 503 forever and plans quietly lost their filters
+        (FC-8). Now a failure is retried with backoff, a good vocabulary is
+        kept (and served) through a later failure, and a good one is re-read
+        hourly. One caller fetches at a time; the others get what is in hand.
         """
-        if RecipeCandidatesClient._vocab_cache is not None:
-            return RecipeCandidatesClient._vocab_cache
+        cls = RecipeCandidatesClient
+        now = time.monotonic()
+        cached, expires = cls._vocab_cache, cls._vocab_expires_at
+        if cached is not None and (expires is None or now < expires):
+            return cached
+        if not cls._vocab_lock.acquire(blocking=False):
+            return cached or {}
         try:
-            with httpx.Client(timeout=10.0) as client:
-                response = client.get(f"{self.base_url}/api/v2/tools")
-                response.raise_for_status()
-                vocab = response.json().get("vocabularies") or {}
-        except Exception as exc:  # noqa: BLE001
-            logger.warning("Could not load RecipeWrangler vocabularies: %s", exc)
-            vocab = {}
-        RecipeCandidatesClient._vocab_cache = vocab
-        return vocab
+            try:
+                with httpx.Client(timeout=10.0) as client:
+                    response = client.get(f"{self.base_url}/api/v2/tools")
+                    response.raise_for_status()
+                    vocab = response.json().get("vocabularies") or {}
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("Could not load RecipeWrangler vocabularies: %s", exc)
+                vocab = {}
+            now = time.monotonic()
+            if vocab:
+                cls._vocab_cache = vocab
+                cls._vocab_expires_at = now + self.VOCAB_TTL_SECONDS
+                cls._vocab_backoff = 0.0
+                return vocab
+            # Empty or failed: never cache it as the answer. Keep a good
+            # vocabulary we already had; ask again after the backoff.
+            cls._vocab_backoff = min(
+                self.VOCAB_RETRY_MAX_SECONDS,
+                max(self.VOCAB_RETRY_START_SECONDS, cls._vocab_backoff * 2),
+            )
+            cls._vocab_expires_at = now + cls._vocab_backoff
+            if not cached:
+                cls._vocab_cache = {}
+            return cls._vocab_cache
+        finally:
+            cls._vocab_lock.release()
 
     # The four facet families RecipeWrangler annotates and relaxes. Cuisine was
     # the only one FoodChat ever sent, even though its own client declared all
