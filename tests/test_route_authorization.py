@@ -366,15 +366,16 @@ class TestTheOwnerStillWorks:
 
 
 class TestUnconfiguredDeploymentStillWorks:
-    """Without a secret, FoodChat behaves exactly as it did before.
+    """Local development: no secret, and FOODCHAT_ALLOW_UNSIGNED says so.
 
-    Deliberate: the gateway and FoodChat deploy independently, and a control
-    that breaks the service when only one side has shipped is a control someone
-    reverts under pressure. Setting the secret on both sides IS the enable step.
+    This used to be what production did with no secret, and production ran
+    that way for weeks. It is now an explicit opt-in (the suite's conftest and
+    the Docker dev stage set it); without it, see `TestProductionFailsClosed`.
     """
 
     def test_no_secret_means_no_identity_check(self, monkeypatch, victim):
         monkeypatch.delenv("FOODCHAT_ASSERTION_SECRET", raising=False)
+        monkeypatch.setenv("FOODCHAT_ALLOW_UNSIGNED", "1")
         victim_id, session_id = victim
         auth.set_asserted_member(None)
         api.get_session(session_id=session_id, member_id=victim_id)  # must not raise
@@ -383,6 +384,7 @@ class TestUnconfiguredDeploymentStillWorks:
         """The layer that always existed does not go away when the new one is
         off — otherwise turning the secret off would open everything."""
         monkeypatch.delenv("FOODCHAT_ASSERTION_SECRET", raising=False)
+        monkeypatch.setenv("FOODCHAT_ALLOW_UNSIGNED", "1")
         _, session_id = victim
         auth.set_asserted_member(None)
         with pytest.raises(HTTPException) as e:
@@ -456,3 +458,215 @@ class TestTheProbesStayReachable:
 
     def test_a_trailing_slash_does_not_open_a_gated_path(self):
         assert not auth._is_open_path("/foodchat/sessions/abc/chat/")
+
+
+# ── FC-1: no secret means no service, not an open one ─────────────────────
+
+@pytest.fixture
+def refusing(monkeypatch):
+    """Production with the secret missing: no secret and no dev opt-in."""
+    monkeypatch.delenv("FOODCHAT_ASSERTION_SECRET", raising=False)
+    monkeypatch.delenv("FOODCHAT_ALLOW_UNSIGNED", raising=False)
+    auth.set_asserted_member(None)
+    assert auth.mode() == "refusing"
+
+
+class TestProductionFailsClosed:
+    """The audit's FC-1: the secret was never created in production, FoodChat
+    logged a warning and accepted any member_id from any pod in the cluster.
+    A missing secret now refuses member-scoped work instead."""
+
+    @pytest.mark.parametrize("name", sorted(_routes("x")))
+    def test_every_member_scoped_route_is_refused(self, name, victim, refusing):
+        victim_id, session_id = victim
+        handler, kwargs = _routes(session_id)[name](victim_id)
+        with pytest.raises(HTTPException) as e:
+            handler(**kwargs)
+        assert e.value.status_code == 503, f"{name} returned {e.value.status_code}"
+
+    def test_nothing_is_written_when_refused(self, victim, refusing):
+        victim_id, session_id = victim
+        with pytest.raises(HTTPException):
+            api.rename_session(session_id, api.RenameSessionRequest(
+                member_id=victim_id, title="changed while unconfigured"))
+        services.session_service._sessions.pop(session_id, None)
+        reloaded = services.session_service.get_session(session_id)
+        assert reloaded.title != "changed while unconfigured"
+
+    @pytest.mark.parametrize("call", ["message", "plan", "transcript"])
+    def test_review_reads_are_refused_too(self, call, refusing):
+        """They walk every member's chats by sequential message id."""
+        from routers import review_router
+
+        with pytest.raises(HTTPException) as e:
+            review_router._reviewer_only()
+        assert e.value.status_code == 503
+
+    def test_the_dev_opt_in_is_explicit(self, monkeypatch, victim):
+        monkeypatch.delenv("FOODCHAT_ASSERTION_SECRET", raising=False)
+        for off in ("", "0", "false", "no"):
+            monkeypatch.setenv("FOODCHAT_ALLOW_UNSIGNED", off)
+            assert auth.mode() == "refusing", off
+        monkeypatch.setenv("FOODCHAT_ALLOW_UNSIGNED", "1")
+        assert auth.mode() == "unsigned"
+
+    def test_a_secret_wins_over_the_opt_in(self, monkeypatch):
+        """Leaving the dev flag on in a deployment that HAS a secret must not
+        turn verification off."""
+        monkeypatch.setenv("FOODCHAT_ALLOW_UNSIGNED", "1")
+        monkeypatch.setenv("FOODCHAT_ASSERTION_SECRET", SECRET)
+        assert auth.mode() == "enforced"
+        auth.set_asserted_member(None)
+        with pytest.raises(auth.AssertionError_):
+            auth.check_member("someone")
+
+    def test_readiness_fails_so_a_rollout_stalls(self, refusing):
+        from fastapi import Response
+
+        response = Response()
+        body = api.readiness_check(response)
+        if hasattr(body, "__await__"):
+            import asyncio
+            body = asyncio.run(body)
+        assert body["ready"] is False
+        assert body["checks"]["member_assertions"] == "missing"
+        assert response.status_code == 503
+
+    def test_readiness_is_fine_when_enforced(self, monkeypatch):
+        from fastapi import Response
+
+        monkeypatch.setattr(services, "orchestrator_service", object())
+        response = Response()
+        body = api.readiness_check(response)
+        if hasattr(body, "__await__"):
+            import asyncio
+            body = asyncio.run(body)
+        assert body["checks"]["member_assertions"] == "enforced"
+        assert body["ready"] is True
+
+
+class TestTheMiddlewareOverHTTP:
+    """The same three modes, through a real ASGI stack."""
+
+    def _client(self):
+        from fastapi import FastAPI
+        from fastapi.testclient import TestClient
+
+        app = FastAPI()
+        app.middleware("http")(auth.assertion_middleware)
+
+        @app.get("/foodchat/health")
+        def health():
+            return {"ok": True}
+
+        @app.get("/foodchat/members/{member_id}/sessions")
+        def sessions(member_id: str):
+            return {"member": auth.asserted_member()}
+
+        return TestClient(app)
+
+    def test_refusing_mode_is_a_503_and_probes_stay_open(self, refusing):
+        client = self._client()
+        assert client.get("/foodchat/members/m1/sessions").status_code == 503
+        assert client.get("/foodchat/health").status_code == 200
+
+    def test_enforced_mode_needs_a_valid_assertion(self):
+        client = self._client()
+        assert client.get("/foodchat/members/m1/sessions").status_code == 401
+        good = client.get(
+            "/foodchat/members/m1/sessions",
+            headers={auth.HEADER: auth.sign("m1", key=SECRET)},
+        )
+        assert good.status_code == 200 and good.json() == {"member": "m1"}
+
+    def test_the_gateways_signature_is_what_we_verify(self):
+        """Byte-for-byte the gateway's minting (wisefood-api
+        backend/foodchat.py `_sign_member`), so the format cannot drift."""
+        import hashlib
+        import hmac
+        import time
+
+        expires = int(time.time()) + 300
+        digest = hmac.new(SECRET.encode(), f"m-1|{expires}".encode(),
+                          hashlib.sha256).hexdigest()
+        assert auth.verify(f"m-1.{expires}.{digest}", key=SECRET) == "m-1"
+
+
+# ── FC-2: an empty member id is nobody, not anybody ───────────────────────
+
+class TestAnEmptyMemberIdIsRefused:
+    """`get_session(member_id="")` skipped the ownership check (`if member_id
+    and …`). Worst case is the unverified dev mode, so test there."""
+
+    @pytest.fixture(autouse=True)
+    def unsigned(self, monkeypatch):
+        monkeypatch.delenv("FOODCHAT_ASSERTION_SECRET", raising=False)
+        monkeypatch.setenv("FOODCHAT_ALLOW_UNSIGNED", "1")
+
+    def test_the_service_treats_empty_as_a_mismatch(self, victim):
+        _, session_id = victim
+        assert services.session_service.get_session(session_id, member_id="") is None
+
+    @pytest.mark.parametrize("blank", ["", "   "])
+    @pytest.mark.parametrize("name", sorted(_routes("x")))
+    def test_no_route_accepts_a_blank_member(self, name, blank, victim):
+        _, session_id = victim
+        try:
+            handler, kwargs = _routes(session_id)[name](blank)
+        except Exception:
+            return  # the request model itself refused it (422 over HTTP)
+        with pytest.raises(HTTPException) as e:
+            handler(**kwargs)
+        assert e.value.status_code in (404, 422), f"{name} returned {e.value.status_code}"
+
+    def test_the_request_models_refuse_it(self):
+        from pydantic import ValidationError
+
+        with pytest.raises(ValidationError):
+            api.ChatRequest(member_id="", content="hi")
+        with pytest.raises(ValidationError):
+            api.ToolInvokeRequest(member_id="", arguments={})
+
+    @pytest.mark.parametrize("bad", ["", "   ", 0, None, False])
+    def test_a_tool_cannot_skip_ownership_with_a_falsy_session(self, bad, victim):
+        victim_id, _ = victim
+        with pytest.raises(HTTPException) as e:
+            api.invoke_tool("summarize_week", api.ToolInvokeRequest(
+                member_id=victim_id, arguments={"session_id": bad}))
+        assert e.value.status_code == 400
+
+
+# ── FC-3: identity before any write ───────────────────────────────────────
+
+class TestRenameChecksBeforeItWrites:
+    def _title(self, session_id):
+        services.session_service._sessions.pop(session_id, None)
+        return services.session_service.get_session(session_id).title
+
+    def test_a_forged_identity_changes_nothing(self, victim, attacker):
+        victim_id, session_id = victim
+        before = self._title(session_id)
+        auth.set_asserted_member(attacker)
+        with pytest.raises(HTTPException) as e:
+            api.rename_session(session_id, api.RenameSessionRequest(
+                member_id=victim_id, title="pwned by attacker"))
+        assert e.value.status_code == 401
+        assert self._title(session_id) == before
+
+    def test_an_honest_attacker_changes_nothing(self, victim, attacker):
+        _, session_id = victim
+        before = self._title(session_id)
+        auth.set_asserted_member(attacker)
+        with pytest.raises(HTTPException) as e:
+            api.rename_session(session_id, api.RenameSessionRequest(
+                member_id=attacker, title="pwned by attacker"))
+        assert e.value.status_code == 404
+        assert self._title(session_id) == before
+
+    def test_the_owner_still_renames(self, victim):
+        victim_id, session_id = victim
+        auth.set_asserted_member(victim_id)
+        out = api.rename_session(session_id, api.RenameSessionRequest(
+            member_id=victim_id, title="Week of soups"))
+        assert out.title == "Week of soups"
+        assert self._title(session_id) == "Week of soups"

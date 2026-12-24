@@ -214,12 +214,13 @@ class WeeklyPlanService:
 
         pantry = state.pantry
         if pantry:
-            logger.info("[%s] Pantry to use up: %s", session_id, ", ".join(pantry))
+            logger.info("[%s] Pantry to use up: %d item(s)", session_id, len(pantry))
         # Union of every diet stated this session, plus the profile's own inside
         # RecipeActionSpace.
         standing_diet = list(state.diet_tags)
         if standing_diet:
-            logger.info("[%s] Diet in force: %s", session_id, ", ".join(standing_diet))
+            logger.info("[%s] Diet in force: %d tag(s)", session_id, len(standing_diet))
+            logger.debug("[%s] Diet in force: %s", session_id, ", ".join(standing_diet))
 
         # Standing seeds (M3): dishes the user consented to "always include"
         # auto-anchor into fresh weekly plans when no explicit seeds compete.

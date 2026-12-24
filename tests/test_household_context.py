@@ -270,7 +270,7 @@ class TestWhyADishIsOnTheTable:
 
 
 class _Profiles(ProfileService):
-    """The gateway, replaced: three members and a call log."""
+    """The gateway, replaced: three members of one household and a call log."""
 
     def __init__(self):
         self.calls = []
@@ -278,7 +278,12 @@ class _Profiles(ProfileService):
 
     def get_member_profile(self, member_id):
         self.calls.append(member_id)
-        return self._members[member_id][1]()
+        # Every member has a household; the diner check now refuses one that
+        # does not say where it belongs (FC-15).
+        return {**self._members[member_id][1](), "household_id": "h-1"}
+
+    def _household_member_names(self, household_id):
+        return {m: name for m, (name, _p) in self._members.items()} if household_id == "h-1" else {}
 
     def get_member_name(self, member_id):
         return self._members[member_id][0]
@@ -414,12 +419,39 @@ class TestADinerWhoCannotBeLoadedOrIsNotOurs:
             service.build_session_profile("m-me", ["m-anna", "m-tom"])
         assert issubclass(DinerNotInHousehold, ValueError), "the router's 404, never 403"
 
-    def test_an_unknown_household_is_not_a_mismatch(self):
-        """Older gateway rows carry no household id; refusing them would lock
-        every such family out of household planning."""
-        service = self._service(households={"m-me": "h-1"})
+    def test_a_diner_whose_household_is_unknown_is_refused(self):
+        """FC-15: "unknown" used to count as "same household", so naming any
+        member id merged that member's allergies into your session. The
+        gateway compares household ids the same strict way."""
+        from services.profile_service import DinerNotInHousehold
 
-        assert service.build_session_profile("m-me", ["m-anna"])["cooking_for"] == ["m-me", "m-anna"]
+        service = self._service(households={"m-anna": ""})
+        with pytest.raises(DinerNotInHousehold):
+            service.build_session_profile("m-me", ["m-anna"])
+
+    def test_an_owner_whose_household_is_unknown_cannot_add_diners(self):
+        from services.profile_service import DinerNotInHousehold
+
+        service = self._service(households={"m-me": ""})
+        with pytest.raises(DinerNotInHousehold):
+            service.build_session_profile("m-me", ["m-anna"])
+        # ...but can still plan alone
+        assert service.build_session_profile("m-me")["household"]
+
+    def test_a_diner_who_cannot_be_loaded_is_named_only_from_our_household(self):
+        """The old path asked the gateway for the name of whoever it was given,
+        loaded or not, and returned it — a name leak across households."""
+        class _Stranger(_Profiles):
+            def get_member_profile(self, member_id):
+                if member_id == "m-stranger":
+                    raise RuntimeError("not found")
+                return super().get_member_profile(member_id)
+
+            def get_member_name(self, member_id):
+                raise AssertionError("an unverified member's name was looked up")
+
+        profile = _Stranger().build_session_profile("m-me", ["m-stranger"], always_name_diners=False)
+        assert profile["diners_unavailable"] == [{"member_id": "m-stranger", "name": ""}]
 
 
 class TestWhatTheOtherDinersRejected:

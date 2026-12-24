@@ -59,6 +59,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Any, Optional
 
+import pii
 import texts
 from agents import DishIngredientEstimator, OrchestratorAgent, PlanAnalyst, ToolSelector
 from backend.observability import trace_context
@@ -100,6 +101,32 @@ MAX_OFFERED_FAVORITES = 3
 # turn is never treated as dead, short enough that a crash frees the session
 # before the member gives up on it.
 _TURN_GUARD_TTL = 120.0
+
+
+def _claim(owner, session_id: str) -> tuple[bool, float]:
+    """Claim a session on `owner`'s guard (the class, or an instance that
+    carries its own): (claimed, stamp).
+
+    Check and claim under one lock, so two threads cannot both find it free.
+    A stale entry means a turn died without unwinding; bounded by the budget
+    plus slack, so a crash cannot lock a session out for good.
+    """
+    now = time.monotonic()
+    with owner._turn_lock:
+        started = owner._turns_in_flight.get(session_id)
+        busy = started is not None and (now - started) < _TURN_GUARD_TTL
+        if not busy:
+            owner._turns_in_flight[session_id] = now
+    return (not busy), now
+
+
+def _release(owner, session_id: str, stamp: float) -> None:
+    """Release OUR claim only. If a stale claim of ours was taken over by a
+    newer turn, popping unconditionally would free the session out from under
+    that turn."""
+    with owner._turn_lock:
+        if owner._turns_in_flight.get(session_id) == stamp:
+            owner._turns_in_flight.pop(session_id, None)
 
 
 class SessionAccessError(ValueError):
@@ -188,6 +215,21 @@ class OrchestratorService:
         return session
 
     @staticmethod
+    def _note_member_words(session, *extra: Optional[str]) -> None:
+        """Record what the member wrote, for redaction before any model call.
+
+        This turn's words and every earlier user message (the history the
+        prompts replay). A no-op unless PII_REDACTION is on (FC-10).
+        """
+        if not pii.ENABLED:
+            return
+        history = getattr(session, "conversation", None) or ()
+        pii.note_member_texts(
+            [*extra, *(getattr(m, "content", None) for m in history
+                       if getattr(m, "role", None) == "user")]
+        )
+
+    @staticmethod
     def _limit_turn(session) -> Optional[ChatTurn]:
         """The refusal turn when the session hit its message cap, else None."""
         if not session.is_at_message_limit:
@@ -222,14 +264,10 @@ class OrchestratorService:
         replicas the same member would need two tabs on two pods, and the
         database write is still atomic.
         """
-        now = time.monotonic()
-        with self._turn_lock:
-            started = self._turns_in_flight.get(session_id)
-            # A stale entry means a turn died without unwinding. Bounded by the
-            # budget plus slack, so a crash cannot lock a session out for good.
-            busy = started is not None and (now - started) < _TURN_GUARD_TTL
-            if not busy:
-                self._turns_in_flight[session_id] = now
+        # `self`, not the class: an instance may carry its own guard state
+        # (the turn-reporting tests do), and lookups fall back to the class.
+        claimed, now = _claim(self, session_id)
+        busy = not claimed
         try:
             # A boolean rather than an exception: `@contextmanager` runs this
             # body at `__enter__`, so a `try/except` around the CALL would never
@@ -243,8 +281,7 @@ class OrchestratorService:
             raise
         finally:
             if not busy:
-                with self._turn_lock:
-                    self._turns_in_flight.pop(session_id, None)
+                _release(self, session_id, now)
             # Reported here, not at the four entry points, because this is the
             # one thing all four share — and because it is the only place that
             # also sees a refused turn, a turn that hit the message cap, and a
@@ -252,6 +289,43 @@ class OrchestratorService:
             # alone, so three of the four entry points and every failed turn
             # were missing from the record.
             self._report_turn(session_id, outcome, now)
+
+    @classmethod
+    def _claim_session(cls, session_id: str) -> tuple[bool, float]:
+        """Claim the session if nothing is running on it: (claimed, stamp)."""
+        return _claim(cls, session_id)
+
+    @classmethod
+    def _release_session(cls, session_id: str, stamp: float) -> None:
+        """Release OUR claim (see `_release`)."""
+        _release(cls, session_id, stamp)
+
+    @classmethod
+    def session_busy(cls, session_id: str) -> bool:
+        """Whether a turn (or a guarded state change) holds this session now."""
+        with cls._turn_lock:
+            started = cls._turns_in_flight.get(session_id)
+            return started is not None and (time.monotonic() - started) < _TURN_GUARD_TTL
+
+    @classmethod
+    @contextmanager
+    def hold_session(cls, session_id: str):
+        """The per-session guard for things that are not turns (FC-16).
+
+        Pantry, facet, diner and memory writes, and the mutating `/tools/*`,
+        change the same in-memory `Session` a running turn is planning from.
+        Run outside the guard, a diner change mid-turn could store a plan built
+        for the old diners against the new profile — allergy coverage that no
+        longer matches who the plan says it covers. They take the same claim a
+        turn does, and yield False (busy) instead of waiting, like a turn.
+        No turn reporting: these are not turns.
+        """
+        claimed, stamp = cls._claim_session(session_id)
+        try:
+            yield claimed
+        finally:
+            if claimed:
+                cls._release_session(session_id, stamp)
 
     @staticmethod
     def _busy_turn() -> ChatTurn:
@@ -346,6 +420,7 @@ class OrchestratorService:
         # inner stage a fresh full allowance.
         with self._one_turn_at_a_time(session_id) as claimed, \
                 trace_context(session_id=session_id, user_id=member_id), \
+                pii.member_text(), \
                 turn_budget.start():
             if not claimed:
                 return self._busy_turn()
@@ -353,6 +428,7 @@ class OrchestratorService:
             # one turn extracting twice, not to carry an answer into the next.
             turn_intake.forget()
             session = self._owned_session(session_id, member_id)
+            self._note_member_words(session, message)
             limit_turn = self._limit_turn(session)
             if limit_turn is not None:
                 return limit_turn
@@ -435,7 +511,8 @@ class OrchestratorService:
             if not title:
                 return
             self.session_service.rename_session(session_id, member_id, title)
-            logger.info("[%s] Auto-titled session: %r", session_id, title)
+            logger.info("[%s] Auto-titled session", session_id)
+            logger.debug("[%s] Auto-title: %r", session_id, title)
         except Exception as exc:  # noqa: BLE001
             logger.warning("[%s] Auto-title failed: %s", session_id, exc)
 
@@ -1832,6 +1909,7 @@ class OrchestratorService:
         # inner stage a fresh full allowance.
         with self._one_turn_at_a_time(session_id) as claimed, \
                 trace_context(session_id=session_id, user_id=member_id), \
+                pii.member_text(), \
                 turn_budget.start():
             if not claimed:
                 return self._busy_turn()
@@ -1839,6 +1917,7 @@ class OrchestratorService:
             # one turn extracting twice, not to carry an answer into the next.
             turn_intake.forget()
             session = self._owned_session(session_id, member_id)
+            self._note_member_words(session)
             limit_turn = self._limit_turn(session)
             if limit_turn is not None:
                 return limit_turn
@@ -1909,6 +1988,7 @@ class OrchestratorService:
         # inner stage a fresh full allowance.
         with self._one_turn_at_a_time(session_id) as claimed, \
                 trace_context(session_id=session_id, user_id=member_id), \
+                pii.member_text(), \
                 turn_budget.start():
             if not claimed:
                 return self._busy_turn()
@@ -1916,6 +1996,7 @@ class OrchestratorService:
             # one turn extracting twice, not to carry an answer into the next.
             turn_intake.forget()
             session = self._owned_session(session_id, member_id)
+            self._note_member_words(session)
             limit_turn = self._limit_turn(session)
             if limit_turn is not None:
                 return limit_turn
@@ -1929,12 +2010,14 @@ class OrchestratorService:
                 target = canvas.plan_type if canvas is not None else "daily"
 
             if target == "weekly" and session.get_current_weekly_plan() is not None:
-                logger.info("[%s] Regenerating weekly plan: %s", session_id, message)
+                logger.info("[%s] Regenerating weekly plan (%d chars)", session_id, len(message))
+                logger.debug("[%s] Regeneration query: %s", session_id, message)
                 return self._handle_weekly(
                     session_id, message, "refine_plan", is_refinement=True,
                 )
             is_refinement = session.get_current_daily_plan() is not None
-            logger.info("[%s] Regenerating daily plan: %s", session_id, message)
+            logger.info("[%s] Regenerating daily plan (%d chars)", session_id, len(message))
+            logger.debug("[%s] Regeneration query: %s", session_id, message)
             return self._handle_plan(
                 session_id, message,
                 "refine_plan" if is_refinement else "daily_plan",
@@ -1957,11 +2040,13 @@ class OrchestratorService:
         # one in-flight claim per turn.
         with self._one_turn_at_a_time(session_id) as claimed, \
                 trace_context(session_id=session_id, user_id=member_id), \
+                pii.member_text(), \
                 turn_budget.start():
             if not claimed:
                 return self._busy_turn()
             turn_intake.forget()
             session = self._owned_session(session_id, member_id)
+            self._note_member_words(session, plan_text, context)
             limit_turn = self._limit_turn(session)
             if limit_turn is not None:
                 return limit_turn
@@ -1993,6 +2078,7 @@ class OrchestratorService:
         # inner stage a fresh full allowance.
         with self._one_turn_at_a_time(session_id) as claimed, \
                 trace_context(session_id=session_id, user_id=member_id), \
+                pii.member_text(), \
                 turn_budget.start():
             if not claimed:
                 return self._busy_turn()
@@ -2000,6 +2086,7 @@ class OrchestratorService:
             # one turn extracting twice, not to carry an answer into the next.
             turn_intake.forget()
             session = self._owned_session(session_id, member_id)
+            self._note_member_words(session, message)
             limit_turn = self._limit_turn(session)
             if limit_turn is not None:
                 return limit_turn

@@ -1215,6 +1215,10 @@ CHATBOT_SYSTEM_INSTRUCTIONS = (
 # single-brace JSON examples are returned verbatim.
 
 import logging as _logging  # noqa: E402
+import os as _os  # noqa: E402
+import queue as _queue  # noqa: E402
+import threading as _threading  # noqa: E402
+import time as _time  # noqa: E402
 
 from backend.observability import get_langfuse_client  # noqa: E402
 
@@ -1312,25 +1316,23 @@ class _Prompt:
         self.cache_ttl_seconds = cache_ttl_seconds
 
     def _text(self) -> str:
-        """The live template — Langfuse text if available, else the fallback."""
+        """The live template — Langfuse text if we have it, else the fallback.
+
+        Never waits on the network. This used to call `get_prompt` on every
+        compile, and a failed fetch was not remembered, so with Langfuse
+        unreachable (production: its host does not resolve) every one of the
+        ~20 compiles in a planning turn paid the SDK's retries again — 0.5 to
+        5 seconds each, out of a 70-second turn budget (FC-6). The fetch now
+        happens in a background thread (`_PROMPTS`), failures back off, and
+        a compile uses whatever text is already in hand.
+        """
         client = get_langfuse_client()
         if client is None:
             return self.fallback
         try:
-            # ``fallback=`` makes get_prompt resilient: a fetch failure returns
-            # a client wrapping our text rather than raising. The in-process
-            # cache (ttl 60s) means a UI edit propagates within ~1 min with no
-            # per-request latency and no redeploy.
-            managed = client.get_prompt(
-                self.name,
-                fallback=self.fallback,
-                label=self.label,
-                cache_ttl_seconds=self.cache_ttl_seconds,
-            )
-            text = getattr(managed, "prompt", None) if managed is not None else None
-            return text if text else self.fallback
+            return _PROMPTS.text(self, client)
         except Exception as exc:  # never let prompt fetch break a request
-            _prompt_logger.warning("get_prompt(%s) failed; using fallback: %s", self.name, exc)
+            _prompt_logger.warning("prompt lookup %s failed; using fallback: %s", self.name, exc)
             return self.fallback
 
     def compile(self, **variables) -> str:
@@ -1346,6 +1348,207 @@ class _Prompt:
                 "compile(%s) failed; using in-code fallback: %s", self.name, exc
             )
             return self.fallback.format(**variables)
+
+
+# --- fetching managed prompt text, off the request path -------------------- #
+
+def _env_seconds(name: str, default: float) -> float:
+    try:
+        return max(0.1, float((_os.getenv(name) or "").strip() or default))
+    except ValueError:
+        return default
+
+
+#: One fetch may take this long (the SDK takes whole seconds). Short: it runs
+#: in the background, and a slow Langfuse is better treated as a down one.
+PROMPT_FETCH_TIMEOUT_SECONDS = max(1, int(_env_seconds("FOODCHAT_PROMPT_FETCH_TIMEOUT", 2)))
+#: First wait after a failure, doubling to the maximum while it keeps failing.
+PROMPT_RETRY_START_SECONDS = _env_seconds("FOODCHAT_PROMPT_RETRY_START", 30)
+PROMPT_RETRY_MAX_SECONDS = _env_seconds("FOODCHAT_PROMPT_RETRY_MAX", 600)
+#: Consecutive transport failures (on any prompts) that mean "Langfuse is
+#: down" rather than "this prompt is missing", and pause every fetch.
+_HOST_DOWN_AFTER = 3
+
+
+class _PromptFetcher:
+    """Langfuse prompt text, fetched in the background, failures remembered.
+
+    * `text()` never does I/O. It returns the last text Langfuse served for
+      the prompt, or the in-code fallback, and asks for a refresh when the
+      copy in hand is older than the prompt's TTL (60 s), so a UI edit still
+      lands within about a minute.
+    * One worker thread does the fetching, one request per prompt at a time,
+      with `max_retries=0` and a short timeout.
+    * A failure is remembered (a negative cache): that prompt is not asked for
+      again until its backoff ends (30 s doubling to 10 min). A run of
+      transport failures across prompts means Langfuse itself is down, and
+      pauses all fetches with the same backoff instead of failing 52 prompts
+      one by one. A 404 (a prompt not seeded yet) only backs off that prompt.
+    """
+
+    def __init__(self):
+        self._lock = _threading.Lock()
+        self._live: dict = {}          # name -> (text, fetched_at monotonic)
+        self._failed: dict = {}        # name -> (retry_at, backoff)
+        self._host_down_until = 0.0
+        self._host_backoff = 0.0
+        self._streak = 0
+        self._pending: set = set()
+        self._queue: "_queue.Queue" = _queue.Queue()
+        self._worker = None
+
+    # -- the request path ------------------------------------------------- #
+
+    def text(self, prompt: "_Prompt", client) -> str:
+        now = _time.monotonic()
+        with self._lock:
+            entry = self._live.get(prompt.name)
+        if entry is None or now - entry[1] >= prompt.cache_ttl_seconds:
+            self._schedule(prompt, client, now)
+        return entry[0] if entry is not None else prompt.fallback
+
+    # -- background -------------------------------------------------------- #
+
+    def _allowed(self, name: str, now: float) -> bool:
+        if now < self._host_down_until:
+            return False
+        failed = self._failed.get(name)
+        return failed is None or now >= failed[0]
+
+    def _schedule(self, prompt: "_Prompt", client, now: float) -> None:
+        with self._lock:
+            if prompt.name in self._pending or not self._allowed(prompt.name, now):
+                return
+            self._pending.add(prompt.name)
+            if self._worker is None or not self._worker.is_alive():
+                self._worker = _threading.Thread(
+                    target=self._run, name="langfuse-prompt-fetch", daemon=True,
+                )
+                self._worker.start()
+        self._queue.put((prompt, client))
+
+    def _run(self) -> None:
+        while True:
+            prompt, client = self._queue.get()
+            try:
+                self.fetch_now(prompt, client)
+            except Exception:  # pragma: no cover - fetch_now never raises
+                _prompt_logger.debug("prompt fetch crashed", exc_info=True)
+            finally:
+                with self._lock:
+                    self._pending.discard(prompt.name)
+
+    def fetch_now(self, prompt: "_Prompt", client) -> bool:
+        """Fetch one prompt on THIS thread. True when Langfuse served it.
+
+        For the worker, the boot-time warm-up and tests — never a request.
+        Honours the backoff, so a down Langfuse is not asked again early.
+        """
+        now = _time.monotonic()
+        with self._lock:
+            if not self._allowed(prompt.name, now):
+                return False
+        try:
+            managed = client.get_prompt(
+                prompt.name,
+                label=prompt.label,
+                # Our own copy is the cache; this is a refresh, so fetch fresh.
+                cache_ttl_seconds=0,
+                max_retries=0,
+                fetch_timeout_seconds=PROMPT_FETCH_TIMEOUT_SECONDS,
+            )
+            text = getattr(managed, "prompt", None) if managed is not None else None
+            if not isinstance(text, str) or not text:
+                raise ValueError("empty prompt text")
+        except Exception as exc:  # noqa: BLE001
+            self._record_failure(prompt.name, exc)
+            return False
+        with self._lock:
+            self._live[prompt.name] = (text, _time.monotonic())
+            self._failed.pop(prompt.name, None)
+            recovered = self._host_backoff > 0
+            self._streak = 0
+            self._host_backoff = 0.0
+            self._host_down_until = 0.0
+        if recovered:
+            _prompt_logger.info("Langfuse prompts reachable again.")
+        return True
+
+    def _record_failure(self, name: str, exc: BaseException) -> None:
+        now = _time.monotonic()
+        missing = _read_failure_means_missing(exc)
+        with self._lock:
+            _, backoff = self._failed.get(name, (0.0, 0.0))
+            backoff = min(PROMPT_RETRY_MAX_SECONDS, max(PROMPT_RETRY_START_SECONDS, backoff * 2))
+            self._failed[name] = (now + backoff, backoff)
+            host_down = False
+            if not missing:
+                self._streak += 1
+                if self._streak >= _HOST_DOWN_AFTER:
+                    self._host_backoff = min(
+                        PROMPT_RETRY_MAX_SECONDS,
+                        max(PROMPT_RETRY_START_SECONDS, self._host_backoff * 2),
+                    )
+                    self._host_down_until = now + self._host_backoff
+                    self._streak = 0
+                    host_down = True
+            pause = self._host_backoff
+        if host_down:
+            # One line per pause, not one per prompt per compile.
+            _prompt_logger.warning(
+                "Langfuse prompts unreachable (%s); using the in-code prompts "
+                "and retrying in %ds.", exc, int(pause),
+            )
+        else:
+            _prompt_logger.debug("get_prompt(%s) failed; using fallback: %s", name, exc)
+
+    def status(self) -> str:
+        """For /ready: where compiled prompt text comes from right now."""
+        now = _time.monotonic()
+        with self._lock:
+            if now < self._host_down_until:
+                return f"in-code (langfuse unreachable, retry in {int(self._host_down_until - now)}s)"
+            if self._live:
+                return f"langfuse ({len(self._live)} fetched)"
+            return "in-code (fetch failing, retrying)" if self._failed else "in-code (not fetched yet)"
+
+    def reset(self) -> None:
+        """Forget everything. For tests."""
+        with self._lock:
+            self._live.clear()
+            self._failed.clear()
+            self._pending.clear()
+            self._host_down_until = 0.0
+            self._host_backoff = 0.0
+            self._streak = 0
+
+
+_PROMPTS = _PromptFetcher()
+
+
+def prompt_source() -> str:
+    """Where compiled prompt text comes from, for the readiness report."""
+    if get_langfuse_client() is None:
+        return "in-code (langfuse not configured)"
+    return _PROMPTS.status()
+
+
+def warm_prompts(*, client=None, registry=None) -> int:
+    """Fetch every registered prompt once, on the calling (background) thread.
+
+    Run at boot after the seed sync so the first turns already compile with
+    the Langfuse text. Stops early when Langfuse turns out to be down (the
+    backoff refuses the rest). Returns how many were fetched.
+    """
+    if client is None:
+        client = get_langfuse_client()
+    if client is None:
+        return 0
+    fetched = 0
+    for prompt in (registry if registry is not None else ALL_PROMPTS):
+        if _PROMPTS.fetch_now(prompt, client):
+            fetched += 1
+    return fetched
 
 
 def _reg(name: str, fallback: str) -> _Prompt:
@@ -1492,13 +1695,25 @@ def sync_prompts(*, client=None, registry=None) -> dict:
         return counts  # tracing disabled — nothing to seed
 
     registry = registry if registry is not None else ALL_PROMPTS
+    transient_streak = 0
     for prompt in registry:
+        if transient_streak >= _HOST_DOWN_AFTER:
+            # Langfuse is not answering: checking the other prompts one by one
+            # only repeats the same failure (52 warnings at every boot in prod).
+            counts["unchecked"] += 1
+            continue
         # Existence check WITHOUT a fallback (so a missing prompt raises) and
         # WITHOUT the cache (ttl 0), so it isn't answered from stale state.
+        # No SDK retries and a short timeout: this is a background seed, and a
+        # prompt left unchecked is seeded on the next boot.
         try:
-            existing = client.get_prompt(prompt.name, label=prompt.label, cache_ttl_seconds=0)
+            existing = client.get_prompt(
+                prompt.name, label=prompt.label, cache_ttl_seconds=0,
+                max_retries=0, fetch_timeout_seconds=PROMPT_FETCH_TIMEOUT_SECONDS,
+            )
         except Exception as exc:  # noqa: BLE001
             if not _read_failure_means_missing(exc):
+                transient_streak += 1
                 _prompt_logger.warning(
                     "Could not check whether %s exists (%s) — leaving it "
                     "alone rather than risk overwriting a UI edit.",
@@ -1507,6 +1722,7 @@ def sync_prompts(*, client=None, registry=None) -> dict:
                 counts["unchecked"] += 1
                 continue
             existing = None
+        transient_streak = 0
         if existing is not None:
             counts["skipped"] += 1
             continue

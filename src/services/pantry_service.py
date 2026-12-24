@@ -163,7 +163,7 @@ def extract_pantry_delta(message: str, *, extractor=None) -> PlanningStateDelta:
     have = normalize_items(payload.get("have") or [])
     used_up = normalize_items(payload.get("used_up") or [])
     if have or used_up:
-        logger.info("Pantry delta: +%s -%s", list(have), list(used_up))
+        logger.info("Pantry delta: +%d -%d", len(have), len(used_up))
     return PlanningStateDelta(pantry_add=have, pantry_remove=used_up)
 
 

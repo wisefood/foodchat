@@ -17,6 +17,11 @@ _TMP_DIR = tempfile.mkdtemp(prefix="foodchat-tests-")
 os.environ["DATABASE_URL"] = f"sqlite:///{_TMP_DIR}/test.db"
 os.environ.setdefault("GROQ_API_KEY", "gsk_test_dummy_key")
 os.environ.setdefault("RECIPEWRANGLER_API_URL", "http://recipewrangler.test:8001")
+# The suite calls handlers as a local developer would: no gateway, no secret.
+# Production now REFUSES that (auth.mode() == "refusing"), so the suite opts in
+# explicitly, the same way a developer's .env does. The files that test the
+# refusal itself clear it.
+os.environ.setdefault("FOODCHAT_ALLOW_UNSIGNED", "1")
 
 SRC = str(Path(__file__).resolve().parents[1] / "src")
 if SRC not in sys.path:

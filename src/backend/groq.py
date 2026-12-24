@@ -43,6 +43,29 @@ GROQ_TIMEOUT_SECONDS = float(os.getenv("GROQ_TIMEOUT", "45"))
 GROQ_MAX_RETRIES = int(os.getenv("GROQ_MAX_RETRIES", "1"))
 
 
+class RedactingChatGroq(ChatGroq):
+    """ChatGroq that redacts member-authored PII before the request (FC-10).
+
+    In `invoke`, before LangChain's callbacks run, so the Langfuse trace gets
+    the redacted text too. A no-op unless PII_REDACTION is on and the turn
+    recorded what the member wrote (see `pii.member_text`).
+    """
+
+    def invoke(self, input, config=None, **kwargs):  # noqa: A002 — LangChain's name
+        import pii
+
+        return super().invoke(pii.redact_messages(input), config, **kwargs)
+
+    # Serialised exactly as ChatGroq, so traces, run names and anything keyed
+    # on the model class (Langfuse, the usage callback) see no difference.
+    @classmethod
+    def lc_id(cls) -> list[str]:
+        return ChatGroq.lc_id()
+
+    def get_name(self, suffix=None, *, name=None) -> str:
+        return super().get_name(suffix, name=name or self.name or "ChatGroq")
+
+
 class GroqConnectionPool:
     """
     Connection pool for ChatGroq instances.
@@ -223,7 +246,7 @@ class GroqConnectionPool:
                 # stayed open.
                 final_kwargs.setdefault("request_timeout", GROQ_TIMEOUT_SECONDS)
                 final_kwargs.setdefault("max_retries", GROQ_MAX_RETRIES)
-                self._pool[pool_key] = ChatGroq(
+                self._pool[pool_key] = RedactingChatGroq(
                     model=model,
                     temperature=temperature,
                     api_key=used_api_key,

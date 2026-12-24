@@ -53,6 +53,10 @@ EXPOSE 8000
 ENV SERVER_HOST=0.0.0.0
 ENV SERVER_PORT=8000
 ENV LOG_LEVEL=DEBUG
+# Local development only: accept member_id without the gateway's signed
+# assertion. The prod stage below never sets this, so a deployment without
+# FOODCHAT_ASSERTION_SECRET refuses member requests instead of trusting them.
+ENV FOODCHAT_ALLOW_UNSIGNED=1
 ENV PYTHONDONTWRITEBYTECODE=1
 ENV PYTHONUNBUFFERED=1
 

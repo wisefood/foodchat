@@ -61,7 +61,8 @@ def extract_diet_delta(message: str, *, extractor=None) -> PlanningStateDelta:
 
     filterable, claims = split_diet_intent(raw)
     if filterable or claims:
-        logger.info("Diet intent: filters=%s claims=%s", filterable, claims)
+        logger.info("Diet intent: %d filter(s), %d claim(s)", len(filterable), len(claims))
+        logger.debug("Diet intent: filters=%s claims=%s", filterable, claims)
     from services.intent_facets import claim_tags_for
 
     return PlanningStateDelta(

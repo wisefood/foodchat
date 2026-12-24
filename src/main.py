@@ -29,6 +29,7 @@ load_dotenv()
 from fastapi import FastAPI  # noqa: E402 — must follow load_dotenv()
 
 import auth  # noqa: E402
+import forwarded_identity  # noqa: E402
 import reply_language  # noqa: E402
 from db import init_db  # noqa: E402
 from routers import foodchat_router, review_router  # noqa: E402
@@ -106,10 +107,40 @@ async def lifespan(app: FastAPI):
                 logger.info("Langfuse prompt sync: %s", result)
         except Exception as exc:  # observability must never break the app
             logger.warning("Langfuse prompt sync failed: %s", exc)
+        # Then fetch the live text once, here in the background, so turns
+        # compile with it from the start without ever waiting on Langfuse.
+        try:
+            from prompts import warm_prompts
+            warm_prompts()
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Langfuse prompt warm-up failed: %s", exc)
 
     threading.Thread(
         target=_seed_prompts, name="langfuse-prompt-sync", daemon=True
     ).start()
+
+    # Chat retention (FOODCHAT_RETENTION_DAYS; off by default). A daemon
+    # thread: deleting old conversations must never delay or fail a boot.
+    try:
+        import retention
+
+        retention.start_sweeper()
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("Chat retention not started: %s", exc)
+
+    # Optional: size anyio's worker pool, which every sync handler shares
+    # (40 by default). Turn admission (services.admission) already keeps the
+    # long-running turns to a fraction of it; raise this together with
+    # FOODCHAT_MAX_CONCURRENT_TURNS if a bigger pod should run more at once.
+    pool_size = (os.getenv("FOODCHAT_THREADPOOL_SIZE") or "").strip()
+    if pool_size:
+        try:
+            import anyio.to_thread
+
+            anyio.to_thread.current_default_thread_limiter().total_tokens = max(1, int(pool_size))
+            logger.info("Worker thread pool sized to %s", pool_size)
+        except Exception as exc:  # a bad value must not stop the pod
+            logger.warning("Ignoring FOODCHAT_THREADPOOL_SIZE=%r: %s", pool_size, exc)
 
     yield
 
@@ -150,13 +181,27 @@ app.add_middleware(obs_context.RequestContextMiddleware)
 # inherits it.
 app.add_middleware(reply_language.ReplyLanguageMiddleware)
 
-if auth.enforcing():
+# The gateway's FoodScholar-audience identity assertion, relayed verbatim on
+# FoodScholar calls made for THIS request only (never cached or logged).
+# Outermost for the same reason as the language.
+app.add_middleware(forwarded_identity.ForwardedIdentityMiddleware)
+
+if auth.mode() == "enforced":
     logger.info("Member assertions ENFORCED (FOODCHAT_ASSERTION_SECRET is set).")
-else:
+elif auth.mode() == "unsigned":
     logger.warning(
-        "FOODCHAT_ASSERTION_SECRET is not set: FoodChat will accept any "
-        "member_id it is given. Anything that can reach this port can act as "
-        "any member. Set the same secret here and on the gateway to close it."
+        "FOODCHAT_ALLOW_UNSIGNED is on and FOODCHAT_ASSERTION_SECRET is not set: "
+        "FoodChat will accept any member_id it is given. Local development "
+        "only: anything that can reach this port can act as any member."
+    )
+else:
+    # Fail closed. This line used to be a warning followed by serving every
+    # request unverified, which is how production ran without the secret.
+    logger.error(
+        "FOODCHAT_ASSERTION_SECRET is not set: every member-scoped request will "
+        "be REFUSED (503) and /foodchat/ready reports not ready. Set the same "
+        "secret here and on the gateway, or FOODCHAT_ALLOW_UNSIGNED=1 for local "
+        "development only."
     )
 
 app.include_router(foodchat_router.router)

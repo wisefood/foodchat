@@ -31,14 +31,16 @@ Their gateway proxies were removed in the same change.
 """
 
 import logging
+from contextlib import contextmanager
 from datetime import datetime
-from typing import Dict, List, Literal, Optional
+from typing import Annotated, Dict, List, Literal, Optional
 
-from fastapi import APIRouter, HTTPException, Query, Response, status
+from fastapi import APIRouter, HTTPException, Path, Query, Response, status
 from sqlalchemy import text as sa_text
 from pydantic import BaseModel, Field
 
 import auth
+import obs_context
 import services
 from db import (
     SessionLocal,
@@ -46,11 +48,13 @@ from db import (
     db_get_message_by_id,
     db_list_feedback,
 )
+from models.planning_state import MAX_PANTRY_ITEM_CHARS, MAX_PANTRY_ITEMS
 from models.session import MealCourse
-from services import plan_parameters
+from services import admission, plan_parameters, turn_budget
 from services.candidates_client import MEAL_SLOTS
-from services.orchestrator_service import SessionAccessError
+from services.orchestrator_service import OrchestratorService, SessionAccessError
 from services.profile_service import DinerNotInHousehold
+from services.session_service import MessageLimitReached
 
 logger = logging.getLogger(__name__)
 
@@ -65,13 +69,27 @@ router = APIRouter(
 # Request / Response models
 # ---------------------------------------------------------------------------
 
+# A member id is a UUID from the gateway. Bounded and NON-EMPTY on every model
+# and query that takes one: an empty `member_id` used to reach
+# `get_session(member_id="")`, whose ownership check was `if member_id and …`
+# — so an empty id skipped it and read anyone's session.
+MAX_MEMBER_ID_CHARS = 128
+MemberId = Annotated[str, Field(min_length=1, max_length=MAX_MEMBER_ID_CHARS)]
+MemberPath = Path(..., min_length=1, max_length=MAX_MEMBER_ID_CHARS)
+
+# Input bounds (FC-13). A household is a handful of people; a memory value is
+# a food or a condition; the pantry bounds live with the state they cap.
+MAX_DINERS = 12
+MAX_MEMORY_VALUE_CHARS = 100
+
 
 class CreateSessionRequest(BaseModel):
-    member_id: str
+    member_id: MemberId
     # Household members this session cooks for (M3). The primary member is
     # always included; extra diners contribute hard constraints (allergies,
     # diets — union) and soft preferences (weighted below the primary's).
-    cooking_for: Optional[List[str]] = None
+    # Bounded: each entry costs several gateway calls (FC-13).
+    cooking_for: Optional[List[MemberId]] = Field(None, max_length=MAX_DINERS)
 
 
 class SessionResponse(BaseModel):
@@ -89,12 +107,12 @@ class SessionResponse(BaseModel):
 
 
 class RenameSessionRequest(BaseModel):
-    member_id: str
+    member_id: MemberId
     title: str = Field(..., min_length=1, max_length=120)
 
 
 class SavePlanRequest(BaseModel):
-    member_id: str
+    member_id: MemberId
     saved: bool = True
     # Optional custom name; defaults to the session title or plan type.
     title: Optional[str] = Field(None, max_length=120)
@@ -292,19 +310,24 @@ MAX_MESSAGE_CHARS = 4000
 
 class ChatRequest(BaseModel):
     content: str = Field(..., min_length=1, max_length=MAX_MESSAGE_CHARS)
-    member_id: str
+    member_id: MemberId
 
 
 class MemorySuggestionModel(BaseModel):
-    """A consent nudge shown under an assistant message (M3)."""
-    id: str
-    kind: str            # like | dislike | cuisine | constraint | allergy_hint | standing_seed
-    value: str
-    statement: str
+    """A consent nudge shown under an assistant message (M3).
+
+    Echoed back by the client and written to the durable profile on accept,
+    so every field is bounded (FC-13) — generously above what FoodChat itself
+    generates, which is what a well-behaved client sends back.
+    """
+    id: str = Field(..., max_length=64)
+    kind: str = Field(..., max_length=32)   # like | dislike | cuisine | constraint | allergy_hint | standing_seed
+    value: str = Field(..., max_length=MAX_MEMORY_VALUE_CHARS)
+    statement: str = Field(..., max_length=1000)
     # What in the turn supports this, echoed back on accept and stored with the
     # memory. It is the answer to "why am I seeing this?" in the memory panel,
-    # and it was being extracted and then discarded.
-    evidence: Optional[str] = None
+    # and it was being extracted and then discarded. Stored truncated to 240.
+    evidence: Optional[str] = Field(None, max_length=1000)
 
 
 class CitationResponse(BaseModel):
@@ -470,7 +493,7 @@ class ConversationPage(BaseModel):
 
 
 class FeedbackRequest(BaseModel):
-    member_id: str
+    member_id: MemberId
     # Declared rather than checked in the handler: an unknown rating was a
     # value that reached the database and skewed the feedback the grader reads.
     rating: Literal["up", "down"]
@@ -478,13 +501,13 @@ class FeedbackRequest(BaseModel):
 
 
 class MemoryDecisionRequest(BaseModel):
-    member_id: str
+    member_id: MemberId
     decision: str        # "accept" | "decline"
     suggestion: MemorySuggestionModel
 
 
 class PlanParametersRequest(BaseModel):
-    member_id: str
+    member_id: MemberId
     values: dict         # {parameter_key: chosen_value} — sanitized server-side
     # The card's own address (echoed back from the card payload) so the
     # values refine the plan the card was rendered with, not whichever
@@ -500,13 +523,13 @@ class ComposePick(BaseModel):
     silently disappears from the plan.
     """
     meal_type: Literal[MEAL_SLOTS]
-    recipe_id: str = Field(min_length=1)
-    title: Optional[str] = None       # display name; also the id-miss fallback
+    recipe_id: str = Field(min_length=1, max_length=200)
+    title: Optional[str] = Field(None, max_length=200)   # display name; also the id-miss fallback
     day: Optional[int] = Field(default=None, ge=1, le=7)  # weekly plans only
 
 
 class ComposeRequest(BaseModel):
-    member_id: str
+    member_id: MemberId
     # One pick per addressed slot. 21 is a full week; a longer list is not a
     # compose, and each pick is resolved against the corpus one at a time.
     picks: List[ComposePick] = Field(..., max_length=21)
@@ -521,7 +544,7 @@ MAX_PASTED_PLAN_CHARS = 8000
 
 class ScorePlanRequest(BaseModel):
     """The text box: a meal plan the member wrote, pasted as free text."""
-    member_id: str
+    member_id: MemberId
     plan_text: str = Field(min_length=1, max_length=MAX_PASTED_PLAN_CHARS)
     # "auto" reads the shape from the text; "daily"/"weekly" settles it
     plan_type: Literal["auto", "daily", "weekly"] = "auto"
@@ -534,8 +557,8 @@ class MemoryDecisionResponse(BaseModel):
 
 
 class SetDinersRequest(BaseModel):
-    member_id: str
-    cooking_for: List[str]
+    member_id: MemberId
+    cooking_for: List[MemberId] = Field(..., max_length=MAX_DINERS)
 
 
 class DinersResponse(BaseModel):
@@ -590,6 +613,34 @@ def _require_orchestrator_service():
     return services.orchestrator_service
 
 
+#: What a member is told when something breaks on our side. The exception
+#: text stays in the log: SQLAlchemy, psycopg2, httpx and Groq messages carry
+#: internal hostnames, ports, SQL with bound parameters and provider details,
+#: and the gateway forwarded `detail` straight to the browser.
+SERVER_ERROR_DETAIL = "Something went wrong on our side. Please try again in a moment."
+
+#: Same message for every lookup or ownership failure, so the response never
+#: says which one it was (and never echoes the session id back).
+NOT_FOUND_DETAIL = "Session not found or access denied"
+
+
+def _server_error(where: str, session_id: Optional[str], exc: BaseException) -> HTTPException:
+    """Log the real error with its stack; hand the caller a generic one.
+
+    The request id is the bridge: it is in every log line for this request
+    and in the gateway's, so a member quoting it finds the stack.
+    """
+    logger.error("[%s] %s 500: %s", session_id or "-", where, exc, exc_info=True)
+    request_id = obs_context.get_request_id()
+    detail = SERVER_ERROR_DETAIL + (f" (reference {request_id})" if request_id else "")
+    return HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail=detail)
+
+
+def _message_limit(where: str, session_id: str, exc: MessageLimitReached) -> HTTPException:
+    logger.warning("[%s] %s 429: message limit (%d)", session_id, where, exc.limit)
+    return HTTPException(status_code=status.HTTP_429_TOO_MANY_REQUESTS, detail=str(exc))
+
+
 def _require_member(member_id: str) -> str:
     """Refuse a request that claims to be someone the gateway did not vouch for.
 
@@ -602,8 +653,18 @@ def _require_member(member_id: str) -> str:
     you are" — and unlike session ownership there is nothing to leak, because
     the answer does not depend on any session existing.
     """
+    # Checked here as well as on the models: a handler called directly (the
+    # tests, a future internal caller) has no pydantic in front of it, and an
+    # empty id is exactly the value that used to skip the ownership check.
+    if not isinstance(member_id, str) or not member_id.strip():
+        raise HTTPException(status_code=422, detail="member_id is required")
     try:
         auth.check_member(member_id)
+    except auth.AssertionsUnconfigured as exc:
+        # Not the caller's fault: this pod cannot verify anyone. Fail closed.
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc)
+        ) from None
     except auth.AssertionError_ as exc:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED, detail=str(exc)
@@ -628,6 +689,69 @@ def _require_session(session_id: str, member_id: str):
             status_code=status.HTTP_404_NOT_FOUND, detail="Session not found or access denied"
         )
     return session
+
+
+# ---------------------------------------------------------------------------
+# Admission: how many turns run at once, and one change per session at a time
+# ---------------------------------------------------------------------------
+
+#: What a member hears when the session is busy with another request.
+BUSY_DETAIL = "Still working on your last request. Please try again in a moment."
+BUSY_RETRY_AFTER_SECONDS = 5
+
+
+def _too_many(detail: str, retry_after: int) -> HTTPException:
+    """A 429 the gateway passes through as a rate limit, with Retry-After."""
+    return HTTPException(
+        status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+        detail=detail,
+        headers={"Retry-After": str(max(1, int(retry_after)))},
+    )
+
+
+@contextmanager
+def _turn_admission(session_id: str, member_id: str, *, guard_held: bool = False):
+    """Admit one model-backed request, or refuse it with a 429.
+
+    Wraps every turn endpoint and every mutating or model-backed tool: the
+    work that holds a thread for a minute and spends model calls. Two checks,
+    both before any of that work starts:
+
+    * a concurrency slot (FC-5), released whatever the turn does;
+    * one unit of the member's daily cap (FC-4) — not charged for a turn the
+      per-session guard is about to refuse as "still working", so a member
+      double-clicking does not pay twice for one answer. `guard_held` says
+      the caller already holds that guard (the tools), so it is ours.
+    """
+    try:
+        release = admission.TURNS.acquire(member_id)
+    except admission.TurnRefused as exc:
+        raise _too_many(exc.detail, exc.retry_after) from None
+    try:
+        if guard_held or not OrchestratorService.session_busy(session_id):
+            try:
+                admission.DAILY.charge(member_id)
+            except admission.TurnRefused as exc:
+                raise _too_many(exc.detail, exc.retry_after) from None
+        yield
+    finally:
+        release()
+
+
+@contextmanager
+def _session_write(session_id: str):
+    """Hold the session's turn guard for a state change, or refuse (FC-16).
+
+    A pantry, facet, diner or memory write that lands while a turn is planning
+    changes the profile that turn is planning from. Refused like a second
+    turn rather than queued; the change takes milliseconds, so the window in
+    which a turn is told "busy" by one is equally small.
+    """
+    with OrchestratorService.hold_session(session_id) as held:
+        if not held:
+            logger.info("[%s] State change refused: the session is busy", session_id)
+            raise _too_many(BUSY_DETAIL, BUSY_RETRY_AFTER_SECONDS)
+        yield
 
 
 # ---------------------------------------------------------------------------
@@ -664,16 +788,13 @@ def create_session(request: CreateSessionRequest):
     except DinerNotInHousehold as e:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(e))
     except Exception as e:
-        logger.error("Failed to create session for member %s: %s", request.member_id, e, exc_info=True)
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail=str(e)
-        )
+        raise _server_error("create_session", None, e) from None
 
 
 @router.get("/sessions/{session_id}", response_model=SessionResponse)
 def get_session(
     session_id: str,
-    member_id: str = Query(..., description="Must match session owner"),
+    member_id: str = Query(..., min_length=1, max_length=MAX_MEMBER_ID_CHARS, description="Must match session owner"),
 ):
     """Get session state and metadata. Only the owning member may read it."""
     session = _require_session(session_id, member_id)
@@ -690,7 +811,7 @@ def get_session(
 @router.delete("/sessions/{session_id}", status_code=status.HTTP_204_NO_CONTENT)
 def delete_session(
     session_id: str,
-    member_id: str = Query(..., description="Must match session owner"),
+    member_id: str = Query(..., min_length=1, max_length=MAX_MEMBER_ID_CHARS, description="Must match session owner"),
 ):
     """Delete a session. Only the owning member may delete it."""
     _require_member(member_id)
@@ -703,6 +824,10 @@ def delete_session(
 @router.patch("/sessions/{session_id}", response_model=SessionResponse)
 def rename_session(session_id: str, request: RenameSessionRequest):
     """Rename a session. Only the owning member may."""
+    # Identity and ownership BEFORE the write. This used to rename first and
+    # check second, so a caller with anyone's assertion could retitle a
+    # victim's session and get a 401 back for a change that had already landed.
+    _require_session(session_id, request.member_id)
     if not services.session_service.rename_session(
         session_id, request.member_id, request.title
     ):
@@ -733,7 +858,7 @@ def save_meal_plan(session_id: str, plan_id: str, request: SavePlanRequest):
 
 
 @router.get("/members/{member_id}/saved-plans", response_model=List[SavedPlanResponse])
-def get_member_saved_plans(member_id: str):
+def get_member_saved_plans(member_id: str = MemberPath):
     """Every plan the member saved, across all their sessions, newest first."""
     # Member-scoped rather than session-scoped: the id in the path IS the thing
     # being authorized, so the assertion is the only check there is.
@@ -745,25 +870,26 @@ def get_member_saved_plans(member_id: str):
 
 
 @router.get("/members/{member_id}/sessions", response_model=List[SessionResponse])
-def get_member_sessions(member_id: str):
-    """Get all sessions for a specific member.
+def get_member_sessions(
+    member_id: str = MemberPath,
+    limit: Optional[int] = Query(None, ge=1, le=500, description="Page size; omit for every session"),
+    offset: int = Query(0, ge=0, description="Sessions to skip, oldest first"),
+):
+    """Get all sessions for a specific member (optionally one page of them).
 
     The route the isolation requirement is really about: it lists someone's
     whole conversation history from their id alone.
+
+    Metadata only, from one query — it used to load every session in full to
+    read three fields (FC-7). Without `limit` it returns every session, as it
+    always has: the gateway's account erasure lists them all to delete them.
     """
     _require_member(member_id)
-    sessions = services.session_service.get_member_sessions(member_id)
-    return [
-        SessionResponse(
-            session_id=s.session_id,
-            title=s.title,
-            member_id=s.member_id,
-            state=s.state,
-            message_count=len(s.conversation),
-            created_at=s.created_at,
-        )
-        for s in sessions
-    ]
+    # Called directly (tests, internal callers) the defaults are Query objects.
+    limit = limit if isinstance(limit, int) else None
+    offset = offset if isinstance(offset, int) else 0
+    rows = services.session_service.list_member_sessions(member_id, limit=limit, offset=offset)
+    return [SessionResponse(**row) for row in rows]
 
 
 class MemberCurrentPlansResponse(BaseModel):
@@ -786,7 +912,7 @@ class MemberCurrentPlansResponse(BaseModel):
     "/members/{member_id}/current-plans",
     response_model=MemberCurrentPlansResponse,
 )
-def get_member_current_plans(member_id: str):
+def get_member_current_plans(member_id: str = MemberPath):
     """Most recent daily/weekly plans for a member (dashboard widget)."""
     _require_member(member_id)
     session = services.session_service.get_member_current_plans(member_id)
@@ -839,25 +965,30 @@ def unified_chat(session_id: str, request: ChatRequest):
     # second is authorization that a 503 can skip.
     _require_member(request.member_id)
     orch_svc = _require_orchestrator_service()
+    # Ownership before admission: a caller who does not own the session gets
+    # the 404, not a "busy" or a rate limit that would confirm it exists.
+    _require_session(session_id, request.member_id)
 
-    logger.info("[%s] /chat from member %s: %.120s", session_id, request.member_id, request.content)
-    try:
-        turn = orch_svc.process(session_id, request.member_id, request.content)
-        logger.info(
-            "[%s] /chat response — intent=%s v=%s needs_clarification=%s at_limit=%s",
-            session_id, turn.intent, turn.plan_version, turn.needs_clarification, turn.at_message_limit,
-        )
-    except SessionAccessError as e:
-        # ONLY a lookup/ownership failure is a 404 — a ValueError raised deep
-        # in the planning stack is a server error, not a missing session.
-        logger.warning("[%s] /chat 404: %s", session_id, e)
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(e))
-    except RuntimeError as e:
-        logger.warning("[%s] /chat 429 (message limit): %s", session_id, e)
-        raise HTTPException(status_code=status.HTTP_429_TOO_MANY_REQUESTS, detail=str(e))
-    except Exception as e:
-        logger.error("[%s] /chat 500: %s", session_id, e, exc_info=True)
-        raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail=str(e))
+    # The length, never the text: messages carry allergies, conditions and
+    # children's names, and logs sit outside the erasure path (FC-9).
+    logger.info("[%s] /chat (%d chars)", session_id, len(request.content))
+    with _turn_admission(session_id, request.member_id):
+        try:
+            turn = orch_svc.process(session_id, request.member_id, request.content)
+            logger.info(
+                "[%s] /chat response — intent=%s v=%s needs_clarification=%s at_limit=%s",
+                session_id, turn.intent, turn.plan_version, turn.needs_clarification, turn.at_message_limit,
+            )
+        except SessionAccessError as e:
+            # ONLY a lookup/ownership failure is a 404 — a ValueError raised deep
+            # in the planning stack is a server error, not a missing session.
+            logger.warning("[%s] /chat 404: %s", session_id, e)
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=NOT_FOUND_DETAIL)
+        except MessageLimitReached as e:
+            # Only the real cap. Any other RuntimeError is a server error.
+            raise _message_limit("/chat", session_id, e) from None
+        except Exception as e:
+            raise _server_error("/chat", session_id, e) from None
 
     return _finalize_turn(session_id, turn)
 
@@ -981,21 +1112,24 @@ def compose_plan(session_id: str, request: ComposeRequest):
             detail="No picks provided",
         )
 
+    _require_session(session_id, request.member_id)
     logger.info(
         "[%s] /compose (%s) from member %s: %d pick(s)",
         session_id, plan_type, request.member_id, len(picks),
     )
-    try:
-        turn = orch_svc.compose_plan(
-            session_id, request.member_id, picks,
-            plan_type=plan_type, message=request.message,
-        )
-    except SessionAccessError as e:
-        logger.warning("[%s] /compose 404: %s", session_id, e)
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(e))
-    except Exception as e:
-        logger.error("[%s] /compose 500: %s", session_id, e, exc_info=True)
-        raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail=str(e))
+    with _turn_admission(session_id, request.member_id):
+        try:
+            turn = orch_svc.compose_plan(
+                session_id, request.member_id, picks,
+                plan_type=plan_type, message=request.message,
+            )
+        except SessionAccessError as e:
+            logger.warning("[%s] /compose 404: %s", session_id, e)
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=NOT_FOUND_DETAIL)
+        except MessageLimitReached as e:
+            raise _message_limit("/compose", session_id, e) from None
+        except Exception as e:
+            raise _server_error("/compose", session_id, e) from None
 
     return _finalize_turn(session_id, turn)
 
@@ -1022,24 +1156,24 @@ def score_plan(session_id: str, request: ScorePlanRequest):
     if not request.plan_text.strip():
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="plan_text is empty")
 
+    _require_session(session_id, request.member_id)
     logger.info(
         "[%s] /score-plan (%s) from member %s: %d chars",
         session_id, request.plan_type, request.member_id, len(request.plan_text),
     )
-    try:
-        turn = orch_svc.score_plan(
-            session_id, request.member_id, request.plan_text,
-            plan_type=request.plan_type, context=request.context,
-        )
-    except SessionAccessError as e:
-        logger.warning("[%s] /score-plan 404: %s", session_id, e)
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(e))
-    except RuntimeError as e:
-        logger.warning("[%s] /score-plan 429 (message limit): %s", session_id, e)
-        raise HTTPException(status_code=status.HTTP_429_TOO_MANY_REQUESTS, detail=str(e))
-    except Exception as e:
-        logger.error("[%s] /score-plan 500: %s", session_id, e, exc_info=True)
-        raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail=str(e))
+    with _turn_admission(session_id, request.member_id):
+        try:
+            turn = orch_svc.score_plan(
+                session_id, request.member_id, request.plan_text,
+                plan_type=request.plan_type, context=request.context,
+            )
+        except SessionAccessError as e:
+            logger.warning("[%s] /score-plan 404: %s", session_id, e)
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=NOT_FOUND_DETAIL)
+        except MessageLimitReached as e:
+            raise _message_limit("/score-plan", session_id, e) from None
+        except Exception as e:
+            raise _server_error("/score-plan", session_id, e) from None
 
     return _finalize_turn(session_id, turn)
 
@@ -1066,20 +1200,23 @@ def apply_plan_parameters(session_id: str, request: PlanParametersRequest):
             detail="No valid plan parameter values provided",
         )
 
+    _require_session(session_id, request.member_id)
     logger.info(
         "[%s] /plan-parameters (%s) from member %s: %s",
         session_id, request.plan_type or "active", request.member_id, sanitized,
     )
-    try:
-        turn = orch_svc.apply_plan_parameters(
-            session_id, request.member_id, sanitized, plan_type=request.plan_type,
-        )
-    except SessionAccessError as e:
-        logger.warning("[%s] /plan-parameters 404: %s", session_id, e)
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(e))
-    except Exception as e:
-        logger.error("[%s] /plan-parameters 500: %s", session_id, e, exc_info=True)
-        raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail=str(e))
+    with _turn_admission(session_id, request.member_id):
+        try:
+            turn = orch_svc.apply_plan_parameters(
+                session_id, request.member_id, sanitized, plan_type=request.plan_type,
+            )
+        except SessionAccessError as e:
+            logger.warning("[%s] /plan-parameters 404: %s", session_id, e)
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=NOT_FOUND_DETAIL)
+        except MessageLimitReached as e:
+            raise _message_limit("/plan-parameters", session_id, e) from None
+        except Exception as e:
+            raise _server_error("/plan-parameters", session_id, e) from None
 
     return _finalize_turn(session_id, turn)
 
@@ -1087,7 +1224,7 @@ def apply_plan_parameters(session_id: str, request: PlanParametersRequest):
 @router.get("/sessions/{session_id}/conversation", response_model=ConversationPage)
 def get_conversation(
     session_id: str,
-    member_id: str = Query(..., description="WiseFood member ID — must match session owner"),
+    member_id: str = Query(..., min_length=1, max_length=MAX_MEMBER_ID_CHARS, description="WiseFood member ID — must match session owner"),
     before_id: Optional[int] = Query(None, description="Cursor: return messages with DB id < this value"),
     limit: int = Query(20, ge=1, le=100, description="Number of messages to return"),
 ):
@@ -1138,7 +1275,7 @@ def get_conversation(
 @router.get("/sessions/{session_id}/meal-plans", response_model=List[MealPlanResponse])
 def get_meal_plans(
     session_id: str,
-    member_id: str = Query(..., description="Must match session owner"),
+    member_id: str = Query(..., min_length=1, max_length=MAX_MEMBER_ID_CHARS, description="Must match session owner"),
 ):
     """Get all daily meal plan versions in this session (canvas history)."""
     session = _require_session(session_id, member_id)
@@ -1148,7 +1285,7 @@ def get_meal_plans(
 @router.get("/sessions/{session_id}/meal-plans/current", response_model=Optional[MealPlanResponse])
 def get_current_meal_plan(
     session_id: str,
-    member_id: str = Query(..., description="Must match session owner"),
+    member_id: str = Query(..., min_length=1, max_length=MAX_MEMBER_ID_CHARS, description="Must match session owner"),
 ):
     """Get the current (latest) daily meal plan on the canvas."""
     session = _require_session(session_id, member_id)
@@ -1159,7 +1296,7 @@ def get_current_meal_plan(
 @router.get("/sessions/{session_id}/meal-plans/history", response_model=List[MealPlanResponse])
 def get_daily_plan_history(
     session_id: str,
-    member_id: str = Query(..., description="Must match session owner"),
+    member_id: str = Query(..., min_length=1, max_length=MAX_MEMBER_ID_CHARS, description="Must match session owner"),
 ):
     """
     Full version history of daily meal plans, oldest first. Each entry has
@@ -1173,7 +1310,7 @@ def get_daily_plan_history(
 @router.get("/sessions/{session_id}/weekly-meal-plans", response_model=List[WeeklyMealPlanResponse])
 def get_weekly_meal_plans(
     session_id: str,
-    member_id: str = Query(..., description="Must match session owner"),
+    member_id: str = Query(..., min_length=1, max_length=MAX_MEMBER_ID_CHARS, description="Must match session owner"),
 ):
     """Get all weekly meal plan versions in this session (canvas history)."""
     session = _require_session(session_id, member_id)
@@ -1183,7 +1320,7 @@ def get_weekly_meal_plans(
 @router.get("/sessions/{session_id}/weekly-meal-plans/current", response_model=Optional[WeeklyMealPlanResponse])
 def get_current_weekly_meal_plan(
     session_id: str,
-    member_id: str = Query(..., description="Must match session owner"),
+    member_id: str = Query(..., min_length=1, max_length=MAX_MEMBER_ID_CHARS, description="Must match session owner"),
 ):
     """Get the current (latest) weekly meal plan on the canvas."""
     session = _require_session(session_id, member_id)
@@ -1194,7 +1331,7 @@ def get_current_weekly_meal_plan(
 @router.get("/sessions/{session_id}/weekly-meal-plans/history", response_model=List[WeeklyMealPlanResponse])
 def get_weekly_plan_history(
     session_id: str,
-    member_id: str = Query(..., description="Must match session owner"),
+    member_id: str = Query(..., min_length=1, max_length=MAX_MEMBER_ID_CHARS, description="Must match session owner"),
 ):
     """Full version history of weekly meal plans, oldest first."""
     _require_session(session_id, member_id)
@@ -1264,7 +1401,7 @@ def submit_feedback(session_id: str, message_id: int, request: FeedbackRequest):
 
 @router.get("/members/{member_id}/feedback", response_model=FeedbackListResponse)
 def get_member_feedback(
-    member_id: str,
+    member_id: str = MemberPath,
     limit: int = Query(50, ge=1, le=200),
     offset: int = Query(0, ge=0),
     rating: Optional[str] = Query(None, pattern="^(up|down)$"),
@@ -1323,11 +1460,15 @@ def decide_memory(session_id: str, request: MemoryDecisionRequest):
     session = _require_session(session_id, request.member_id)
 
     try:
-        applied = services.memory_service.decide(
-            session, request.suggestion.model_dump(), request.decision
-        )
+        with _session_write(session_id):
+            applied = services.memory_service.decide(
+                session, request.suggestion.model_dump(), request.decision
+            )
     except ValueError as e:
-        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(e))
+        # The payload failed re-validation. A fixed sentence: a ValueError from
+        # deeper down (a lookup, a parse) can carry ids and internals.
+        logger.warning("[%s] Memory decision refused: %s", session_id, e)
+        raise HTTPException(status_code=422, detail="Invalid memory suggestion payload")
     return MemoryDecisionResponse(applied=applied)
 
 
@@ -1345,22 +1486,25 @@ def set_diners(session_id: str, request: SetDinersRequest):
     """
     session = _require_session(session_id, request.member_id)
 
-    try:
-        profile = services.profile_service.build_session_profile(
-            request.member_id, request.cooking_for, always_name_diners=True
-        )
-    except DinerNotInHousehold as e:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(e))
-    names = profile["cooking_for_names"]
+    # The whole rebuild under the guard: a turn planning from the old diners
+    # must not have its profile swapped underneath it (FC-16).
+    with _session_write(session_id):
+        try:
+            profile = services.profile_service.build_session_profile(
+                request.member_id, request.cooking_for, always_name_diners=True
+            )
+        except DinerNotInHousehold as e:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(e))
+        names = profile["cooking_for_names"]
 
-    # The rebuild starts from member records, so anything the member did in
-    # THIS session — hand-picked dishes, applied slider values, facts they
-    # told us — would be dropped without this carry-over.
-    profile = services.profile_service.carry_session_state(session.user_profile, profile)
+        # The rebuild starts from member records, so anything the member did in
+        # THIS session — hand-picked dishes, applied slider values, facts they
+        # told us — would be dropped without this carry-over.
+        profile = services.profile_service.carry_session_state(session.user_profile, profile)
 
-    session.user_profile = profile
-    services.session_service.persist_profile(session_id)
-    logger.info("[%s] Diners set: %s", session_id, names)
+        session.user_profile = profile
+        services.session_service.persist_profile(session_id)
+    logger.info("[%s] Diners set: %d", session_id, len(names))
     return DinersResponse(
         cooking_for=profile["cooking_for"], cooking_for_names=names,
         unavailable=[
@@ -1440,13 +1584,19 @@ class PlanningStateResponse(BaseModel):
 
 
 class PantryRequest(BaseModel):
-    """Pantry items, as the member typed them. Normalized server-side."""
-    member_id: str
-    items: List[str] = Field(default_factory=list)
+    """Pantry items, as the member typed them. Normalized server-side.
+
+    Bounded per request and in total (FC-13): the whole pantry goes into every
+    regeneration query, and POST is additive.
+    """
+    member_id: MemberId
+    items: List[Annotated[str, Field(max_length=MAX_PANTRY_ITEM_CHARS)]] = Field(
+        default_factory=list, max_length=MAX_PANTRY_ITEMS,
+    )
 
 
 class RegenerateRequest(BaseModel):
-    member_id: str
+    member_id: MemberId
     # The canvas to re-plan, for the same reason /plan-parameters takes one:
     # without it the target is whichever canvas is newest at click time.
     plan_type: Optional[Literal["daily", "weekly"]] = None
@@ -1459,17 +1609,29 @@ def _state_response(session_id: str, delta) -> PlanningStateResponse:
     without returning it — a client that has to re-fetch to find out what its
     own write did is a client that will render a stale chip.
     """
-    state = services.session_service.get_planning_state(session_id)
-    if not delta.is_empty:
-        state = state.merge(delta)
-        services.session_service.set_planning_state(session_id, state)
+    if not callable(delta) and delta.is_empty:
+        return PlanningStateResponse.from_state(
+            services.session_service.get_planning_state(session_id)
+        )
+    # Read-merge-write under the session's guard (FC-16): a turn running on
+    # this session reads and writes the same state, and the merge must see
+    # what it wrote rather than overwrite it with a copy from before it ran.
+    # A callable delta is built from the state read INSIDE the guard (the
+    # pantry replace, which is a diff against what is there now).
+    with _session_write(session_id):
+        state = services.session_service.get_planning_state(session_id)
+        if callable(delta):
+            delta = delta(state)
+        if not delta.is_empty:
+            state = state.merge(delta)
+            services.session_service.set_planning_state(session_id, state)
     return PlanningStateResponse.from_state(state)
 
 
 @router.get("/sessions/{session_id}/planning-state", response_model=PlanningStateResponse)
 def get_planning_state(
     session_id: str,
-    member_id: str = Query(..., description="WiseFood member ID — must match session owner"),
+    member_id: str = Query(..., min_length=1, max_length=MAX_MEMBER_ID_CHARS, description="WiseFood member ID — must match session owner"),
 ):
     """Everything standing for this session: pantry, facets, stated diet, claims.
 
@@ -1496,13 +1658,16 @@ def set_pantry(session_id: str, request: PantryRequest):
 
     _require_session(session_id, request.member_id)
     wanted = pantry_service.normalize_items(request.items)
-    current = services.session_service.get_planning_state(session_id).pantry
-    delta = PlanningStateDelta(
-        pantry_add=tuple(i for i in wanted if i not in current),
-        pantry_remove=tuple(i for i in current if i not in wanted),
-    )
-    logger.info("[%s] Pantry set to %s", session_id, list(wanted))
-    return _state_response(session_id, delta)
+
+    def replace(state):
+        current = state.pantry
+        return PlanningStateDelta(
+            pantry_add=tuple(i for i in wanted if i not in current),
+            pantry_remove=tuple(i for i in current if i not in wanted),
+        )
+
+    logger.info("[%s] Pantry set: %d item(s)", session_id, len(wanted))
+    return _state_response(session_id, replace)
 
 
 @router.post("/sessions/{session_id}/pantry", response_model=PlanningStateResponse)
@@ -1518,15 +1683,28 @@ def add_pantry_items(session_id: str, request: PantryRequest):
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="No usable pantry items provided",
         )
-    logger.info("[%s] Pantry += %s", session_id, list(items))
-    return _state_response(session_id, PlanningStateDelta(pantry_add=items))
+
+    def add(state):
+        # Checked against what is there NOW, inside the guard: POST is
+        # additive, so the per-request cap alone did not bound the total.
+        new = [i for i in items if i not in state.pantry]
+        if len(state.pantry) + len(new) > MAX_PANTRY_ITEMS:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"The pantry holds up to {MAX_PANTRY_ITEMS} items. "
+                       "Remove some before adding more.",
+            )
+        return PlanningStateDelta(pantry_add=items)
+
+    logger.info("[%s] Pantry += %d item(s)", session_id, len(items))
+    return _state_response(session_id, add)
 
 
 @router.delete("/sessions/{session_id}/pantry/{item}", response_model=PlanningStateResponse)
 def remove_pantry_item(
     session_id: str,
     item: str,
-    member_id: str = Query(..., description="WiseFood member ID — must match session owner"),
+    member_id: str = Query(..., min_length=1, max_length=MAX_MEMBER_ID_CHARS, description="WiseFood member ID — must match session owner"),
 ):
     """Take one item out — "used up the zucchini", or heard wrong."""
     from models.planning_state import PlanningStateDelta
@@ -1534,14 +1712,14 @@ def remove_pantry_item(
 
     _require_session(session_id, member_id)
     names = pantry_service.normalize_items([item])
-    logger.info("[%s] Pantry -= %s", session_id, list(names))
+    logger.info("[%s] Pantry -= %d item(s)", session_id, len(names))
     return _state_response(session_id, PlanningStateDelta(pantry_remove=names))
 
 
 class FacetRequest(BaseModel):
     """Facet values to add, from the live vocabulary."""
-    member_id: str
-    values: List[str] = Field(default_factory=list, max_length=12)
+    member_id: MemberId
+    values: List[Annotated[str, Field(max_length=64)]] = Field(default_factory=list, max_length=12)
 
 
 @router.post("/sessions/{session_id}/facets", response_model=PlanningStateResponse)
@@ -1615,7 +1793,7 @@ def add_facets(session_id: str, request: FacetRequest):
 def remove_facet(
     session_id: str,
     value: str,
-    member_id: str = Query(..., description="WiseFood member ID — must match session owner"),
+    member_id: str = Query(..., min_length=1, max_length=MAX_MEMBER_ID_CHARS, description="WiseFood member ID — must match session owner"),
 ):
     """Take back one inferred facet — the removable chip on the plan header.
 
@@ -1649,20 +1827,23 @@ def replan(session_id: str, request: RegenerateRequest):
     # second is authorization that a 503 can skip.
     _require_member(request.member_id)
     orch_svc = _require_orchestrator_service()
+    _require_session(session_id, request.member_id)
     logger.info(
         "[%s] /replan (%s) from member %s",
         session_id, request.plan_type or "active", request.member_id,
     )
-    try:
-        turn = orch_svc.regenerate(
-            session_id, request.member_id, plan_type=request.plan_type,
-        )
-    except SessionAccessError as e:
-        logger.warning("[%s] /replan 404: %s", session_id, e)
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(e))
-    except Exception as e:
-        logger.error("[%s] /replan 500: %s", session_id, e, exc_info=True)
-        raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail=str(e))
+    with _turn_admission(session_id, request.member_id):
+        try:
+            turn = orch_svc.regenerate(
+                session_id, request.member_id, plan_type=request.plan_type,
+            )
+        except SessionAccessError as e:
+            logger.warning("[%s] /replan 404: %s", session_id, e)
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=NOT_FOUND_DETAIL)
+        except MessageLimitReached as e:
+            raise _message_limit("/replan", session_id, e) from None
+        except Exception as e:
+            raise _server_error("/replan", session_id, e) from None
 
     return _finalize_turn(session_id, turn)
 
@@ -1697,9 +1878,13 @@ def get_vocabularies():
 
 
 class ToolInvokeRequest(BaseModel):
-    """Invoke one tool. `member_id` proves ownership of the session it names."""
-    member_id: str
-    arguments: Dict = Field(default_factory=dict)
+    """Invoke one tool. `member_id` proves ownership of the session it names.
+
+    String arguments are bounded by each tool's schema (`maxLength`), checked
+    in `tools._validate`; the argument count is bounded here (FC-13).
+    """
+    member_id: MemberId
+    arguments: Dict = Field(default_factory=dict, max_length=12)
 
 
 @router.get("/tools")
@@ -1727,12 +1912,69 @@ def invoke_tool(tool_name: str, request: ToolInvokeRequest):
     import tools
 
     arguments = dict(request.arguments or {})
-    session_id = arguments.get("session_id")
-    if session_id:
-        _require_session(str(session_id), request.member_id)
+    declared = tools.get(tool_name)
+    takes_session = declared is not None and "session_id" in (
+        declared.parameters.get("properties") or {}
+    )
+    if takes_session:
+        # A tool that works on a session gets its ownership check, always. This
+        # was `if session_id:`, so an empty or falsy id skipped the check
+        # entirely and the tool ran against whatever that resolved to.
+        session_id = arguments.get("session_id")
+        if not isinstance(session_id, str) or not session_id.strip():
+            _require_member(request.member_id)
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"{tool_name} needs session_id.",
+            )
+        _require_session(session_id, request.member_id)
+    else:
+        _require_member(request.member_id)
 
+    # A tool that changes the plan or spends model/candidate calls is a turn in
+    # all but name: it holds a thread for as long as a replan does. It used to
+    # run with no per-session guard, no admission and no budget, so one guest
+    # firing replace_day in parallel could hold every thread in the pool
+    # (FC-5) and race a chat turn on the same canvas (FC-16). Read-only tools
+    # (summaries, totals, the shopping list) are deterministic and fast, and
+    # stay as cheap as the GET routes.
+    heavy = declared is not None and (declared.mutates or declared.uses_model)
+    if heavy and takes_session:
+        with _session_write(session_id):
+            # The conversation's message cap binds the tools too. swap_meal
+            # writes messages and used to hit the cap as a 500 halfway through;
+            # replace_day writes none and ignored it entirely (FC-4). Checked
+            # before admission, so a refused call costs no daily allowance.
+            session = services.session_service.get_session(session_id)
+            if session is not None and session.is_at_message_limit:
+                raise _message_limit(
+                    f"/tools/{tool_name}", session_id,
+                    MessageLimitReached(session.max_messages),
+                )
+            with _turn_admission(session_id, request.member_id, guard_held=True), \
+                    turn_budget.start():
+                return _run_tool(tools, tool_name, arguments)
+    if heavy:
+        with _turn_admission("-", request.member_id, guard_held=True), turn_budget.start():
+            return _run_tool(tools, tool_name, arguments)
+    return _run_tool(tools, tool_name, arguments)
+
+
+def _run_tool(tools, tool_name: str, arguments: dict) -> dict:
+    """Invoke one tool and map its outcome onto HTTP."""
+    import pii
+
+    # A directive or note is the member's own words; with PII_REDACTION on,
+    # they are redacted wherever a model prompt quotes them (FC-10).
+    member_words = [
+        value for key, value in arguments.items()
+        if key != "session_id" and isinstance(value, str)
+    ]
     try:
-        result = tools.invoke(tool_name, arguments)
+        with pii.member_text(*member_words):
+            result = tools.invoke(tool_name, arguments)
+    except MessageLimitReached as exc:
+        raise _message_limit(f"/tools/{tool_name}", str(arguments.get("session_id") or "-"), exc) from None
     except tools.ToolError as exc:
         # Something the caller can fix — a bad day number, no plan yet — so it
         # is a 400 carrying member-facing prose, never a 500.
@@ -1750,26 +1992,48 @@ def invoke_tool(tool_name: str, request: ToolInvokeRequest):
 
 
 @router.get("/health")
-def health_check():
+async def health_check():
     """Liveness: is this process running and able to answer.
 
     Deliberately shallow and deliberately dependency-free. A liveness probe
     that fails when Groq or RecipeWrangler is down restarts a pod that is
     working perfectly — and restarting it does not bring the dependency back.
     Use `/ready` to decide whether to send traffic.
+
+    `async def`, so it runs on the event loop and never waits for a thread.
+    As a sync `def` it shared anyio's 40-thread pool with every planning turn,
+    and forty slow turns queued it past the probe's 5-second timeout — kubelet
+    then restarted a healthy pod and every turn in flight was lost (FC-5).
     """
     return {"status": "ok", "service": "foodchat"}
 
 
+#: The database check's own thread allowance and deadline. Separate from the
+#: default pool so a probe never queues behind turns, and bounded so a hung
+#: database answers "unavailable" inside the probe's timeout instead of
+#: hanging the probe.
+READY_DB_TIMEOUT_SECONDS = 3.0
+_probe_limiter = None
+
+
+def _database_ok() -> None:
+    db = SessionLocal()
+    try:
+        db.execute(sa_text("SELECT 1"))
+    finally:
+        db.close()
+
+
 @router.get("/ready")
-def readiness_check(response: Response):
+async def readiness_check(response: Response):
     """Readiness: can this process actually serve a request.
 
     Two classes of dependency, and only one of them can say no.
 
-    REQUIRED is the database and the orchestrator. Without either, every
-    session-scoped route 500s, so the pod should not be in the load balancer —
-    503, and Kubernetes takes it out until it recovers.
+    REQUIRED is the database, the orchestrator and a way to verify callers
+    (the assertion secret, or the explicit local-development opt-out). Without
+    any of them, every session-scoped route fails, so the pod should not be in
+    the load balancer — 503, and Kubernetes takes it out until it recovers.
 
     OPTIONAL is everything the app degrades around: RecipeWrangler, the data
     catalog, Groq. FoodChat is built to answer without them — an unreachable
@@ -1778,15 +2042,23 @@ def readiness_check(response: Response):
     human reading it, and NOT failing on them keeps a recipe-service blip from
     taking the whole chat offline.
     """
+    import anyio
+
+    global _probe_limiter
+    if _probe_limiter is None:
+        _probe_limiter = anyio.CapacityLimiter(2)
+
     checks: Dict[str, str] = {}
 
     try:
-        db = SessionLocal()
-        try:
-            db.execute(sa_text("SELECT 1"))
-            checks["database"] = "ok"
-        finally:
-            db.close()
+        with anyio.fail_after(READY_DB_TIMEOUT_SECONDS):
+            await anyio.to_thread.run_sync(
+                _database_ok, limiter=_probe_limiter, abandon_on_cancel=True,
+            )
+        checks["database"] = "ok"
+    except TimeoutError:
+        logger.error("Readiness: database did not answer within %ss", READY_DB_TIMEOUT_SECONDS)
+        checks["database"] = "unavailable"
     except Exception as exc:  # noqa: BLE001
         logger.error("Readiness: database unreachable: %s", exc)
         checks["database"] = "unavailable"
@@ -1798,10 +2070,30 @@ def readiness_check(response: Response):
     from backend.catalog import CATALOG
 
     checks["catalog"] = "configured" if CATALOG.available() else "not configured"
-    checks["member_assertions"] = "enforced" if auth.enforcing() else "not configured"
+    # "missing" is fatal on purpose: without the secret every member-scoped
+    # request is refused, so the pod cannot serve — and failing readiness
+    # makes a rollout without the secret stall with the old pod still serving,
+    # instead of replacing it with one that refuses everyone.
+    checks["member_assertions"] = {
+        "enforced": "enforced",
+        "unsigned": "disabled (FOODCHAT_ALLOW_UNSIGNED)",
+        "refusing": "missing",
+    }[auth.mode()]
+
+    # Reported, never fatal: where prompt text comes from. Turns never wait
+    # on Langfuse, so an unreachable one costs UI edits, not answers.
+    from prompts import prompt_source
+
+    checks["prompts"] = prompt_source()
+    # Reported, never fatal: how busy the turn admission is right now.
+    load = admission.TURNS.in_flight()
+    checks["turns_in_flight"] = f"{load['turns']}/{load['limit'] or 'unbounded'}"
 
     required = ("database", "orchestrator")
-    ready = all(checks[name] == "ok" for name in required)
+    ready = (
+        all(checks[name] == "ok" for name in required)
+        and checks["member_assertions"] != "missing"
+    )
     if not ready:
         response.status_code = status.HTTP_503_SERVICE_UNAVAILABLE
     return {"ready": ready, "checks": checks}

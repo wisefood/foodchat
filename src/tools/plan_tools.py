@@ -17,6 +17,7 @@ other 18 and freeing one day's three replaces exactly that day.
 from __future__ import annotations
 
 import logging
+import os
 from typing import Any, Optional
 
 from tools import ToolError, tool
@@ -28,6 +29,13 @@ DAY_NAMES = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday",
 MEAL_ORDER = ["breakfast", "lunch", "dinner"]
 
 _NUTRIENTS = ("calories", "protein_g", "carbs_g", "fat_g", "fiber_g")
+
+#: Most weekly versions one conversation may hold before `replace_day` stops
+#: adding more. Above what the 200-message cap lets chat refinements reach.
+try:
+    MAX_PLAN_VERSIONS = max(1, int(os.getenv("FOODCHAT_MAX_PLAN_VERSIONS", "120")))
+except ValueError:
+    MAX_PLAN_VERSIONS = 120
 
 
 # --------------------------------------------------------------------------- #
@@ -371,7 +379,7 @@ def _summarize_daily_day(plan, day: int) -> dict:
     parameters={
         "type": "object",
         "properties": {
-            "session_id": {"type": "string", "description": "The conversation to read."},
+            "session_id": {"type": "string", "maxLength": 128, "description": "The conversation to read."},
             "plan_type": {
                 "type": "string", "enum": ["daily", "weekly"],
                 "description": "Which canvas to digest. Defaults to whichever "
@@ -457,7 +465,7 @@ def summarize_week(session_id: str, plan_type: str = "") -> dict:
     parameters={
         "type": "object",
         "properties": {
-            "session_id": {"type": "string", "description": "The conversation to read."},
+            "session_id": {"type": "string", "maxLength": 128, "description": "The conversation to read."},
             "day": {
                 "type": "integer", "minimum": 1, "maximum": 7,
                 "description": "On a weekly plan, 1 = Monday through 7 = "
@@ -534,7 +542,7 @@ def summarize_day(session_id: str, day: int, plan_type: str = "") -> dict:
     parameters={
         "type": "object",
         "properties": {
-            "session_id": {"type": "string", "description": "The conversation to read."},
+            "session_id": {"type": "string", "maxLength": 128, "description": "The conversation to read."},
             "plan_type": {
                 "type": "string", "enum": ["daily", "weekly"],
                 "description": "Which canvas to total. Defaults to daily.",
@@ -634,13 +642,14 @@ def plan_totals(session_id: str, plan_type: str = "daily") -> dict:
     parameters={
         "type": "object",
         "properties": {
-            "session_id": {"type": "string", "description": "The conversation to change."},
+            "session_id": {"type": "string", "maxLength": 128, "description": "The conversation to change."},
             "day": {
                 "type": "integer", "minimum": 1, "maximum": 7,
                 "description": "1 = Monday through 7 = Sunday.",
             },
             "note": {
                 "type": "string",
+                "maxLength": 200,
                 "description": (
                     "Optional steer for the new day, e.g. 'lighter' or "
                     "'something with the leftover rice'."
@@ -670,6 +679,16 @@ def replace_day(session_id: str, day: int, note: str = "") -> dict:
 
     svc = _services()
     session, plan = _weekly_plan(session_id)
+
+    # Every call stores a new weekly version and none of them writes a
+    # message, so neither the message cap nor anything else bounded how many
+    # versions one session could pile up — in the database and in memory
+    # (FC-4, FC-7). A chat refinement is bounded by the message cap already.
+    if len(session.weekly_meal_plans) >= MAX_PLAN_VERSIONS:
+        raise ToolError(
+            "This plan has been changed many times in this conversation. "
+            "Start a new conversation to keep reworking it."
+        )
 
     days_present = {int(e.get("day", 0)) for e in plan.entries}
     if day not in days_present:
@@ -807,13 +826,14 @@ def replace_day(session_id: str, day: int, note: str = "") -> dict:
     parameters={
         "type": "object",
         "properties": {
-            "session_id": {"type": "string", "description": "The conversation to change."},
+            "session_id": {"type": "string", "maxLength": 128, "description": "The conversation to change."},
             "meal_type": {
                 "type": "string", "enum": ["breakfast", "lunch", "dinner"],
                 "description": "Which meal to replace.",
             },
             "directive": {
                 "type": "string",
+                "maxLength": 200,
                 "description": "What the new meal must be: 'lighter', 'quicker', "
                                "'vegetarian', 'something with zucchini'.",
             },
@@ -900,9 +920,10 @@ def _swap_request_line(
     parameters={
         "type": "object",
         "properties": {
-            "session_id": {"type": "string", "description": "The conversation whose plan to save."},
+            "session_id": {"type": "string", "maxLength": 128, "description": "The conversation whose plan to save."},
             "title": {
                 "type": "string",
+                "maxLength": 200,
                 "description": "What to call it — 'Meatless Monday', 'the "
                                "week I liked'. Optional; omit to save it "
                                "unnamed.",
@@ -967,7 +988,7 @@ def save_plan(session_id: str, title: str = "", saved: str = "true") -> dict:
     parameters={
         "type": "object",
         "properties": {
-            "session_id": {"type": "string", "description": "The conversation to read."},
+            "session_id": {"type": "string", "maxLength": 128, "description": "The conversation to read."},
             "plan_type": {
                 "type": "string", "enum": ["daily", "weekly"],
                 "description": "Which canvas. Defaults to whichever is active.",

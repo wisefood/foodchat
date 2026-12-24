@@ -2,6 +2,7 @@ import datetime as _dt
 import logging
 import time
 from typing import Any
+from urllib.parse import quote
 
 from backend.platform import WISEFOOD, WiseFoodPool
 from models.household import HOUSEHOLD_FAVORITES_KEY, HOUSEHOLD_KEY, HouseholdContext
@@ -160,11 +161,13 @@ class ProfileService:
                 # everybody. Regional guidelines were applied, and an Irish
                 # household and a Hungarian one were judged by the same rules.
                 self._attach_context(client, member, profile)
+            # Counts only: diets and allergies are health data, and the log is
+            # kept outside the erasure path (FC-9).
             logger.info(
-                "Profile fetched for member %s — diet=%s allergies=%s food_likes=%d food_dislikes=%d.",
+                "Profile fetched for member %s — diet=%d allergies=%d food_likes=%d food_dislikes=%d.",
                 member_id,
-                profile.get("diet"),
-                profile.get("allergies"),
+                len(profile.get("diet") or []),
+                len(profile.get("allergies") or []),
                 len(profile.get("food_likes", [])),
                 len(profile.get("food_dislikes", [])),
             )
@@ -181,7 +184,7 @@ class ProfileService:
         """
         try:
             with self.client_pool.client() as client:
-                response = client.get(f"members/{member_id}/favorites")
+                response = client.get(f"members/{quote(str(member_id), safe='')}/favorites")
                 payload = response.json()
             rows = payload.get("result", payload) or []
             favorites = [r["recipe_id"] for r in rows if isinstance(r, dict) and r.get("recipe_id")]
@@ -201,7 +204,7 @@ class ProfileService:
         """
         try:
             with self.client_pool.client() as client:
-                response = client.get(f"members/{member_id}/adapted-recipes")
+                response = client.get(f"members/{quote(str(member_id), safe='')}/adapted-recipes")
                 payload = response.json()
             rows = payload.get("result", payload) or []
             adapted = {
@@ -234,7 +237,7 @@ class ProfileService:
         """
         try:
             client.post(
-                f"members/{member_id}/profile",
+                f"members/{quote(str(member_id), safe='')}/profile",
                 json={
                     "nutritional_preferences": {},
                     "dietary_groups": [],
@@ -380,10 +383,7 @@ class ProfileService:
                     return False
 
                 if not changed:
-                    logger.info(
-                        "Memory %s=%r already set for member %s — no-op",
-                        kind, value_norm, member_id,
-                    )
+                    logger.info("Memory %s already set for member %s — no-op", kind, member_id)
                     return False
 
                 # Provenance: who learned what, where, when. Reached only when a
@@ -403,7 +403,9 @@ class ProfileService:
                 props["memory_log"] = log
                 profile.properties = props
 
-            logger.info("Memory applied for member %s: %s=%r", member_id, kind, value_norm)
+            # The kind at INFO; the value (an allergy, a diet) only at DEBUG.
+            logger.info("Memory applied for member %s: %s", member_id, kind)
+            logger.debug("Memory value applied: %s=%r", kind, value_norm)
             return True
         except Exception as e:
             logger.error("Failed to apply memory for member %s: %s", member_id, e, exc_info=True)
@@ -430,6 +432,29 @@ class ProfileService:
     # ------------------------------------------------------------------ #
     # Household diners (M3 — "who are we cooking for?")                    #
     # ------------------------------------------------------------------ #
+
+    def _household_member_names(self, household_id: str) -> dict[str, str]:
+        """{member_id: name} for the members of one household, best-effort.
+
+        Used to name a diner whose own profile could not be loaded: listing
+        the session member's household proves the diner belongs to it, so the
+        name is not a leak. Empty on any failure.
+        """
+        if not household_id:
+            return {}
+        try:
+            with self.client_pool.client() as client:
+                household = client.households.get(household_id)
+                members = household.members   # a property: one listing call
+                if callable(members):
+                    members = members()
+                return {
+                    str(getattr(m, "id", "") or ""): str(getattr(m, "name", "") or "")
+                    for m in (members or [])
+                }
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("Household members unavailable: %s", exc)
+            return {}
 
     def get_member_name(self, member_id: str) -> str:
         try:
@@ -523,21 +548,33 @@ class ProfileService:
         ))
         others, loaded, unavailable = [], [], []
         own_household = str(profile.get("household_id") or "")
+        if diners and not own_household:
+            # Fail closed (FC-15). Without the owner's household there is
+            # nothing to check a diner against, and "unknown" used to count as
+            # "allowed" — which let anyone who could name a member id merge
+            # that member's allergies and diet into their own session.
+            logger.warning("Diners refused: the session member's household is unknown")
+            raise DinerNotInHousehold(diners[0])
+        household_names: dict | None = None
         for diner_id in diners:
             try:
                 other = self.get_member_profile(diner_id)
             except Exception as exc:  # noqa: BLE001 — one diner must not sink the session
                 # Planning "for Tom" from a profile that never arrived would
                 # be a plan labelled safe for someone whose allergies are
-                # unknown. He is left out, by name, and the ledger says so.
+                # unknown. He is left out, by name, and the ledger says so —
+                # but the name comes only from the OWNER's household listing:
+                # a member we could not verify is never named back (FC-15).
                 logger.warning("Diner %s left out: profile unavailable (%s)", diner_id, exc)
-                unavailable.append({"member_id": diner_id, "name": self.get_member_name(diner_id)})
+                if household_names is None:
+                    household_names = self._household_member_names(own_household)
+                unavailable.append({"member_id": diner_id, "name": household_names.get(diner_id, "")})
                 continue
             their_household = str(other.get("household_id") or "")
-            if own_household and their_household and their_household != own_household:
-                # Another household's member: their allergies and diet are not
-                # this member's to read. Only refused when BOTH sides say
-                # where they belong — an unknown household is not a mismatch.
+            if their_household != own_household:
+                # Another household's member — or one whose household is
+                # unknown, which is now a refusal rather than a pass. Checked
+                # before anything of theirs is used, named or merged.
                 raise DinerNotInHousehold(diner_id)
             others.append(other)
             loaded.append(diner_id)

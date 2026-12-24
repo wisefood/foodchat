@@ -38,6 +38,13 @@ from typing import Any, Optional
 from models.plan_spec import PlanSpec
 
 
+#: The whole pantry is replayed into every regeneration query, so it is
+#: bounded wherever it grows — the panel, the API and items heard in chat
+#: (FC-13). Past the cap, new items are not added; existing ones stay.
+MAX_PANTRY_ITEMS = 50
+MAX_PANTRY_ITEM_CHARS = 80
+
+
 @dataclass(frozen=True)
 class PlanningState:
     """Everything the member has said that should outlive a single turn."""
@@ -164,8 +171,8 @@ class PlanningState:
         if removed:
             pantry = [item for item in pantry if item not in removed]
         for item in delta.pantry_add or ():
-            value = str(item).strip().lower()
-            if value and value not in pantry:
+            value = str(item).strip().lower()[:MAX_PANTRY_ITEM_CHARS]
+            if value and value not in pantry and len(pantry) < MAX_PANTRY_ITEMS:
                 pantry.append(value)
 
         # Diet: additive, with an explicit clear for "actually, follow my
