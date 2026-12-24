@@ -102,6 +102,32 @@ MAX_OFFERED_FAVORITES = 3
 _TURN_GUARD_TTL = 120.0
 
 
+def _claim(owner, session_id: str) -> tuple[bool, float]:
+    """Claim a session on `owner`'s guard (the class, or an instance that
+    carries its own): (claimed, stamp).
+
+    Check and claim under one lock, so two threads cannot both find it free.
+    A stale entry means a turn died without unwinding; bounded by the budget
+    plus slack, so a crash cannot lock a session out for good.
+    """
+    now = time.monotonic()
+    with owner._turn_lock:
+        started = owner._turns_in_flight.get(session_id)
+        busy = started is not None and (now - started) < _TURN_GUARD_TTL
+        if not busy:
+            owner._turns_in_flight[session_id] = now
+    return (not busy), now
+
+
+def _release(owner, session_id: str, stamp: float) -> None:
+    """Release OUR claim only. If a stale claim of ours was taken over by a
+    newer turn, popping unconditionally would free the session out from under
+    that turn."""
+    with owner._turn_lock:
+        if owner._turns_in_flight.get(session_id) == stamp:
+            owner._turns_in_flight.pop(session_id, None)
+
+
 class SessionAccessError(ValueError):
     """Session missing or owned by another member.
 
@@ -222,14 +248,10 @@ class OrchestratorService:
         replicas the same member would need two tabs on two pods, and the
         database write is still atomic.
         """
-        now = time.monotonic()
-        with self._turn_lock:
-            started = self._turns_in_flight.get(session_id)
-            # A stale entry means a turn died without unwinding. Bounded by the
-            # budget plus slack, so a crash cannot lock a session out for good.
-            busy = started is not None and (now - started) < _TURN_GUARD_TTL
-            if not busy:
-                self._turns_in_flight[session_id] = now
+        # `self`, not the class: an instance may carry its own guard state
+        # (the turn-reporting tests do), and lookups fall back to the class.
+        claimed, now = _claim(self, session_id)
+        busy = not claimed
         try:
             # A boolean rather than an exception: `@contextmanager` runs this
             # body at `__enter__`, so a `try/except` around the CALL would never
@@ -243,8 +265,7 @@ class OrchestratorService:
             raise
         finally:
             if not busy:
-                with self._turn_lock:
-                    self._turns_in_flight.pop(session_id, None)
+                _release(self, session_id, now)
             # Reported here, not at the four entry points, because this is the
             # one thing all four share — and because it is the only place that
             # also sees a refused turn, a turn that hit the message cap, and a
@@ -252,6 +273,43 @@ class OrchestratorService:
             # alone, so three of the four entry points and every failed turn
             # were missing from the record.
             self._report_turn(session_id, outcome, now)
+
+    @classmethod
+    def _claim_session(cls, session_id: str) -> tuple[bool, float]:
+        """Claim the session if nothing is running on it: (claimed, stamp)."""
+        return _claim(cls, session_id)
+
+    @classmethod
+    def _release_session(cls, session_id: str, stamp: float) -> None:
+        """Release OUR claim (see `_release`)."""
+        _release(cls, session_id, stamp)
+
+    @classmethod
+    def session_busy(cls, session_id: str) -> bool:
+        """Whether a turn (or a guarded state change) holds this session now."""
+        with cls._turn_lock:
+            started = cls._turns_in_flight.get(session_id)
+            return started is not None and (time.monotonic() - started) < _TURN_GUARD_TTL
+
+    @classmethod
+    @contextmanager
+    def hold_session(cls, session_id: str):
+        """The per-session guard for things that are not turns (FC-16).
+
+        Pantry, facet, diner and memory writes, and the mutating `/tools/*`,
+        change the same in-memory `Session` a running turn is planning from.
+        Run outside the guard, a diner change mid-turn could store a plan built
+        for the old diners against the new profile — allergy coverage that no
+        longer matches who the plan says it covers. They take the same claim a
+        turn does, and yield False (busy) instead of waiting, like a turn.
+        No turn reporting: these are not turns.
+        """
+        claimed, stamp = cls._claim_session(session_id)
+        try:
+            yield claimed
+        finally:
+            if claimed:
+                cls._release_session(session_id, stamp)
 
     @staticmethod
     def _busy_turn() -> ChatTurn:

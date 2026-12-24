@@ -147,6 +147,20 @@ class FeedbackRow(Base):
     created_at = Column(DateTime(timezone=True), default=utcnow)
 
 
+class MemberDailyUsageRow(Base):
+    """How many model-backed turns a member started on one UTC day (FC-4).
+
+    In the database rather than in memory so the cap survives a pod restart
+    and holds across replicas. One small row per member per active day;
+    rows older than a few days are pruned as the day rolls over.
+    """
+    __tablename__ = "member_daily_usage"
+
+    member_id = Column(String, primary_key=True)
+    day = Column(String(10), primary_key=True)        # YYYY-MM-DD, UTC
+    turns = Column(Integer, nullable=False, default=0)
+
+
 def init_db() -> None:
     """Create all tables if they don't exist. Called at app startup."""
     Base.metadata.create_all(bind=engine)
@@ -694,3 +708,43 @@ def db_update_profile(db: DBSession, session_id: str, user_profile: dict) -> Non
     if row:
         row.user_profile = json.dumps(user_profile)
         db.commit()
+
+
+# ------------------------------------------------------------------ #
+# Per-member daily usage (FC-4)                                        #
+# ------------------------------------------------------------------ #
+
+def db_charge_member_turn(db: DBSession, member_id: str, day: str) -> int:
+    """Count one turn for this member today and return the new total.
+
+    One atomic upsert, so two concurrent turns cannot both read the same
+    count and write the same increment — on PostgreSQL (prod) and SQLite.
+    """
+    table = MemberDailyUsageRow.__table__
+    if engine.dialect.name == "postgresql":
+        from sqlalchemy.dialects.postgresql import insert
+    else:
+        from sqlalchemy.dialects.sqlite import insert
+    stmt = (
+        insert(table)
+        .values(member_id=member_id, day=day, turns=1)
+        .on_conflict_do_update(
+            index_elements=[table.c.member_id, table.c.day],
+            set_={"turns": table.c.turns + 1},
+        )
+        .returning(table.c.turns)
+    )
+    turns = db.execute(stmt).scalar_one()
+    db.commit()
+    return int(turns)
+
+
+def db_prune_member_usage(db: DBSession, before_day: str) -> int:
+    """Delete usage rows for days before `before_day` (YYYY-MM-DD)."""
+    deleted = (
+        db.query(MemberDailyUsageRow)
+        .filter(MemberDailyUsageRow.day < before_day)
+        .delete(synchronize_session=False)
+    )
+    db.commit()
+    return int(deleted or 0)

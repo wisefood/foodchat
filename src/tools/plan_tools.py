@@ -17,6 +17,7 @@ other 18 and freeing one day's three replaces exactly that day.
 from __future__ import annotations
 
 import logging
+import os
 from typing import Any, Optional
 
 from tools import ToolError, tool
@@ -28,6 +29,13 @@ DAY_NAMES = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday",
 MEAL_ORDER = ["breakfast", "lunch", "dinner"]
 
 _NUTRIENTS = ("calories", "protein_g", "carbs_g", "fat_g", "fiber_g")
+
+#: Most weekly versions one conversation may hold before `replace_day` stops
+#: adding more. Above what the 200-message cap lets chat refinements reach.
+try:
+    MAX_PLAN_VERSIONS = max(1, int(os.getenv("FOODCHAT_MAX_PLAN_VERSIONS", "120")))
+except ValueError:
+    MAX_PLAN_VERSIONS = 120
 
 
 # --------------------------------------------------------------------------- #
@@ -670,6 +678,16 @@ def replace_day(session_id: str, day: int, note: str = "") -> dict:
 
     svc = _services()
     session, plan = _weekly_plan(session_id)
+
+    # Every call stores a new weekly version and none of them writes a
+    # message, so neither the message cap nor anything else bounded how many
+    # versions one session could pile up — in the database and in memory
+    # (FC-4, FC-7). A chat refinement is bounded by the message cap already.
+    if len(session.weekly_meal_plans) >= MAX_PLAN_VERSIONS:
+        raise ToolError(
+            "This plan has been changed many times in this conversation. "
+            "Start a new conversation to keep reworking it."
+        )
 
     days_present = {int(e.get("day", 0)) for e in plan.entries}
     if day not in days_present:

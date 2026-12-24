@@ -31,6 +31,7 @@ Their gateway proxies were removed in the same change.
 """
 
 import logging
+from contextlib import contextmanager
 from datetime import datetime
 from typing import Annotated, Dict, List, Literal, Optional
 
@@ -48,9 +49,9 @@ from db import (
     db_list_feedback,
 )
 from models.session import MealCourse
-from services import plan_parameters
+from services import admission, plan_parameters, turn_budget
 from services.candidates_client import MEAL_SLOTS
-from services.orchestrator_service import SessionAccessError
+from services.orchestrator_service import OrchestratorService, SessionAccessError
 from services.profile_service import DinerNotInHousehold
 from services.session_service import MessageLimitReached
 
@@ -644,10 +645,7 @@ def _require_member(member_id: str) -> str:
     # tests, a future internal caller) has no pydantic in front of it, and an
     # empty id is exactly the value that used to skip the ownership check.
     if not isinstance(member_id, str) or not member_id.strip():
-        raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-            detail="member_id is required",
-        )
+        raise HTTPException(status_code=422, detail="member_id is required")
     try:
         auth.check_member(member_id)
     except auth.AssertionsUnconfigured as exc:
@@ -679,6 +677,69 @@ def _require_session(session_id: str, member_id: str):
             status_code=status.HTTP_404_NOT_FOUND, detail="Session not found or access denied"
         )
     return session
+
+
+# ---------------------------------------------------------------------------
+# Admission: how many turns run at once, and one change per session at a time
+# ---------------------------------------------------------------------------
+
+#: What a member hears when the session is busy with another request.
+BUSY_DETAIL = "Still working on your last request. Please try again in a moment."
+BUSY_RETRY_AFTER_SECONDS = 5
+
+
+def _too_many(detail: str, retry_after: int) -> HTTPException:
+    """A 429 the gateway passes through as a rate limit, with Retry-After."""
+    return HTTPException(
+        status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+        detail=detail,
+        headers={"Retry-After": str(max(1, int(retry_after)))},
+    )
+
+
+@contextmanager
+def _turn_admission(session_id: str, member_id: str, *, guard_held: bool = False):
+    """Admit one model-backed request, or refuse it with a 429.
+
+    Wraps every turn endpoint and every mutating or model-backed tool: the
+    work that holds a thread for a minute and spends model calls. Two checks,
+    both before any of that work starts:
+
+    * a concurrency slot (FC-5), released whatever the turn does;
+    * one unit of the member's daily cap (FC-4) — not charged for a turn the
+      per-session guard is about to refuse as "still working", so a member
+      double-clicking does not pay twice for one answer. `guard_held` says
+      the caller already holds that guard (the tools), so it is ours.
+    """
+    try:
+        release = admission.TURNS.acquire(member_id)
+    except admission.TurnRefused as exc:
+        raise _too_many(exc.detail, exc.retry_after) from None
+    try:
+        if guard_held or not OrchestratorService.session_busy(session_id):
+            try:
+                admission.DAILY.charge(member_id)
+            except admission.TurnRefused as exc:
+                raise _too_many(exc.detail, exc.retry_after) from None
+        yield
+    finally:
+        release()
+
+
+@contextmanager
+def _session_write(session_id: str):
+    """Hold the session's turn guard for a state change, or refuse (FC-16).
+
+    A pantry, facet, diner or memory write that lands while a turn is planning
+    changes the profile that turn is planning from. Refused like a second
+    turn rather than queued; the change takes milliseconds, so the window in
+    which a turn is told "busy" by one is equally small.
+    """
+    with OrchestratorService.hold_session(session_id) as held:
+        if not held:
+            logger.info("[%s] State change refused: the session is busy", session_id)
+            raise _too_many(BUSY_DETAIL, BUSY_RETRY_AFTER_SECONDS)
+        yield
 
 
 # ---------------------------------------------------------------------------
@@ -891,24 +952,28 @@ def unified_chat(session_id: str, request: ChatRequest):
     # second is authorization that a 503 can skip.
     _require_member(request.member_id)
     orch_svc = _require_orchestrator_service()
+    # Ownership before admission: a caller who does not own the session gets
+    # the 404, not a "busy" or a rate limit that would confirm it exists.
+    _require_session(session_id, request.member_id)
 
     logger.info("[%s] /chat from member %s: %.120s", session_id, request.member_id, request.content)
-    try:
-        turn = orch_svc.process(session_id, request.member_id, request.content)
-        logger.info(
-            "[%s] /chat response — intent=%s v=%s needs_clarification=%s at_limit=%s",
-            session_id, turn.intent, turn.plan_version, turn.needs_clarification, turn.at_message_limit,
-        )
-    except SessionAccessError as e:
-        # ONLY a lookup/ownership failure is a 404 — a ValueError raised deep
-        # in the planning stack is a server error, not a missing session.
-        logger.warning("[%s] /chat 404: %s", session_id, e)
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=NOT_FOUND_DETAIL)
-    except MessageLimitReached as e:
-        # Only the real cap. Any other RuntimeError is a server error.
-        raise _message_limit("/chat", session_id, e) from None
-    except Exception as e:
-        raise _server_error("/chat", session_id, e) from None
+    with _turn_admission(session_id, request.member_id):
+        try:
+            turn = orch_svc.process(session_id, request.member_id, request.content)
+            logger.info(
+                "[%s] /chat response — intent=%s v=%s needs_clarification=%s at_limit=%s",
+                session_id, turn.intent, turn.plan_version, turn.needs_clarification, turn.at_message_limit,
+            )
+        except SessionAccessError as e:
+            # ONLY a lookup/ownership failure is a 404 — a ValueError raised deep
+            # in the planning stack is a server error, not a missing session.
+            logger.warning("[%s] /chat 404: %s", session_id, e)
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=NOT_FOUND_DETAIL)
+        except MessageLimitReached as e:
+            # Only the real cap. Any other RuntimeError is a server error.
+            raise _message_limit("/chat", session_id, e) from None
+        except Exception as e:
+            raise _server_error("/chat", session_id, e) from None
 
     return _finalize_turn(session_id, turn)
 
@@ -1032,22 +1097,24 @@ def compose_plan(session_id: str, request: ComposeRequest):
             detail="No picks provided",
         )
 
+    _require_session(session_id, request.member_id)
     logger.info(
         "[%s] /compose (%s) from member %s: %d pick(s)",
         session_id, plan_type, request.member_id, len(picks),
     )
-    try:
-        turn = orch_svc.compose_plan(
-            session_id, request.member_id, picks,
-            plan_type=plan_type, message=request.message,
-        )
-    except SessionAccessError as e:
-        logger.warning("[%s] /compose 404: %s", session_id, e)
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=NOT_FOUND_DETAIL)
-    except MessageLimitReached as e:
-        raise _message_limit("/compose", session_id, e) from None
-    except Exception as e:
-        raise _server_error("/compose", session_id, e) from None
+    with _turn_admission(session_id, request.member_id):
+        try:
+            turn = orch_svc.compose_plan(
+                session_id, request.member_id, picks,
+                plan_type=plan_type, message=request.message,
+            )
+        except SessionAccessError as e:
+            logger.warning("[%s] /compose 404: %s", session_id, e)
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=NOT_FOUND_DETAIL)
+        except MessageLimitReached as e:
+            raise _message_limit("/compose", session_id, e) from None
+        except Exception as e:
+            raise _server_error("/compose", session_id, e) from None
 
     return _finalize_turn(session_id, turn)
 
@@ -1074,22 +1141,24 @@ def score_plan(session_id: str, request: ScorePlanRequest):
     if not request.plan_text.strip():
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="plan_text is empty")
 
+    _require_session(session_id, request.member_id)
     logger.info(
         "[%s] /score-plan (%s) from member %s: %d chars",
         session_id, request.plan_type, request.member_id, len(request.plan_text),
     )
-    try:
-        turn = orch_svc.score_plan(
-            session_id, request.member_id, request.plan_text,
-            plan_type=request.plan_type, context=request.context,
-        )
-    except SessionAccessError as e:
-        logger.warning("[%s] /score-plan 404: %s", session_id, e)
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=NOT_FOUND_DETAIL)
-    except MessageLimitReached as e:
-        raise _message_limit("/score-plan", session_id, e) from None
-    except Exception as e:
-        raise _server_error("/score-plan", session_id, e) from None
+    with _turn_admission(session_id, request.member_id):
+        try:
+            turn = orch_svc.score_plan(
+                session_id, request.member_id, request.plan_text,
+                plan_type=request.plan_type, context=request.context,
+            )
+        except SessionAccessError as e:
+            logger.warning("[%s] /score-plan 404: %s", session_id, e)
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=NOT_FOUND_DETAIL)
+        except MessageLimitReached as e:
+            raise _message_limit("/score-plan", session_id, e) from None
+        except Exception as e:
+            raise _server_error("/score-plan", session_id, e) from None
 
     return _finalize_turn(session_id, turn)
 
@@ -1116,21 +1185,23 @@ def apply_plan_parameters(session_id: str, request: PlanParametersRequest):
             detail="No valid plan parameter values provided",
         )
 
+    _require_session(session_id, request.member_id)
     logger.info(
         "[%s] /plan-parameters (%s) from member %s: %s",
         session_id, request.plan_type or "active", request.member_id, sanitized,
     )
-    try:
-        turn = orch_svc.apply_plan_parameters(
-            session_id, request.member_id, sanitized, plan_type=request.plan_type,
-        )
-    except SessionAccessError as e:
-        logger.warning("[%s] /plan-parameters 404: %s", session_id, e)
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=NOT_FOUND_DETAIL)
-    except MessageLimitReached as e:
-        raise _message_limit("/plan-parameters", session_id, e) from None
-    except Exception as e:
-        raise _server_error("/plan-parameters", session_id, e) from None
+    with _turn_admission(session_id, request.member_id):
+        try:
+            turn = orch_svc.apply_plan_parameters(
+                session_id, request.member_id, sanitized, plan_type=request.plan_type,
+            )
+        except SessionAccessError as e:
+            logger.warning("[%s] /plan-parameters 404: %s", session_id, e)
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=NOT_FOUND_DETAIL)
+        except MessageLimitReached as e:
+            raise _message_limit("/plan-parameters", session_id, e) from None
+        except Exception as e:
+            raise _server_error("/plan-parameters", session_id, e) from None
 
     return _finalize_turn(session_id, turn)
 
@@ -1374,17 +1445,15 @@ def decide_memory(session_id: str, request: MemoryDecisionRequest):
     session = _require_session(session_id, request.member_id)
 
     try:
-        applied = services.memory_service.decide(
-            session, request.suggestion.model_dump(), request.decision
-        )
+        with _session_write(session_id):
+            applied = services.memory_service.decide(
+                session, request.suggestion.model_dump(), request.decision
+            )
     except ValueError as e:
         # The payload failed re-validation. A fixed sentence: a ValueError from
         # deeper down (a lookup, a parse) can carry ids and internals.
         logger.warning("[%s] Memory decision refused: %s", session_id, e)
-        raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-            detail="Invalid memory suggestion payload",
-        )
+        raise HTTPException(status_code=422, detail="Invalid memory suggestion payload")
     return MemoryDecisionResponse(applied=applied)
 
 
@@ -1402,21 +1471,24 @@ def set_diners(session_id: str, request: SetDinersRequest):
     """
     session = _require_session(session_id, request.member_id)
 
-    try:
-        profile = services.profile_service.build_session_profile(
-            request.member_id, request.cooking_for, always_name_diners=True
-        )
-    except DinerNotInHousehold as e:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(e))
-    names = profile["cooking_for_names"]
+    # The whole rebuild under the guard: a turn planning from the old diners
+    # must not have its profile swapped underneath it (FC-16).
+    with _session_write(session_id):
+        try:
+            profile = services.profile_service.build_session_profile(
+                request.member_id, request.cooking_for, always_name_diners=True
+            )
+        except DinerNotInHousehold as e:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(e))
+        names = profile["cooking_for_names"]
 
-    # The rebuild starts from member records, so anything the member did in
-    # THIS session — hand-picked dishes, applied slider values, facts they
-    # told us — would be dropped without this carry-over.
-    profile = services.profile_service.carry_session_state(session.user_profile, profile)
+        # The rebuild starts from member records, so anything the member did in
+        # THIS session — hand-picked dishes, applied slider values, facts they
+        # told us — would be dropped without this carry-over.
+        profile = services.profile_service.carry_session_state(session.user_profile, profile)
 
-    session.user_profile = profile
-    services.session_service.persist_profile(session_id)
+        session.user_profile = profile
+        services.session_service.persist_profile(session_id)
     logger.info("[%s] Diners set: %s", session_id, names)
     return DinersResponse(
         cooking_for=profile["cooking_for"], cooking_for_names=names,
@@ -1516,10 +1588,22 @@ def _state_response(session_id: str, delta) -> PlanningStateResponse:
     without returning it — a client that has to re-fetch to find out what its
     own write did is a client that will render a stale chip.
     """
-    state = services.session_service.get_planning_state(session_id)
-    if not delta.is_empty:
-        state = state.merge(delta)
-        services.session_service.set_planning_state(session_id, state)
+    if not callable(delta) and delta.is_empty:
+        return PlanningStateResponse.from_state(
+            services.session_service.get_planning_state(session_id)
+        )
+    # Read-merge-write under the session's guard (FC-16): a turn running on
+    # this session reads and writes the same state, and the merge must see
+    # what it wrote rather than overwrite it with a copy from before it ran.
+    # A callable delta is built from the state read INSIDE the guard (the
+    # pantry replace, which is a diff against what is there now).
+    with _session_write(session_id):
+        state = services.session_service.get_planning_state(session_id)
+        if callable(delta):
+            delta = delta(state)
+        if not delta.is_empty:
+            state = state.merge(delta)
+            services.session_service.set_planning_state(session_id, state)
     return PlanningStateResponse.from_state(state)
 
 
@@ -1553,13 +1637,16 @@ def set_pantry(session_id: str, request: PantryRequest):
 
     _require_session(session_id, request.member_id)
     wanted = pantry_service.normalize_items(request.items)
-    current = services.session_service.get_planning_state(session_id).pantry
-    delta = PlanningStateDelta(
-        pantry_add=tuple(i for i in wanted if i not in current),
-        pantry_remove=tuple(i for i in current if i not in wanted),
-    )
+
+    def replace(state):
+        current = state.pantry
+        return PlanningStateDelta(
+            pantry_add=tuple(i for i in wanted if i not in current),
+            pantry_remove=tuple(i for i in current if i not in wanted),
+        )
+
     logger.info("[%s] Pantry set to %s", session_id, list(wanted))
-    return _state_response(session_id, delta)
+    return _state_response(session_id, replace)
 
 
 @router.post("/sessions/{session_id}/pantry", response_model=PlanningStateResponse)
@@ -1706,21 +1793,23 @@ def replan(session_id: str, request: RegenerateRequest):
     # second is authorization that a 503 can skip.
     _require_member(request.member_id)
     orch_svc = _require_orchestrator_service()
+    _require_session(session_id, request.member_id)
     logger.info(
         "[%s] /replan (%s) from member %s",
         session_id, request.plan_type or "active", request.member_id,
     )
-    try:
-        turn = orch_svc.regenerate(
-            session_id, request.member_id, plan_type=request.plan_type,
-        )
-    except SessionAccessError as e:
-        logger.warning("[%s] /replan 404: %s", session_id, e)
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=NOT_FOUND_DETAIL)
-    except MessageLimitReached as e:
-        raise _message_limit("/replan", session_id, e) from None
-    except Exception as e:
-        raise _server_error("/replan", session_id, e) from None
+    with _turn_admission(session_id, request.member_id):
+        try:
+            turn = orch_svc.regenerate(
+                session_id, request.member_id, plan_type=request.plan_type,
+            )
+        except SessionAccessError as e:
+            logger.warning("[%s] /replan 404: %s", session_id, e)
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=NOT_FOUND_DETAIL)
+        except MessageLimitReached as e:
+            raise _message_limit("/replan", session_id, e) from None
+        except Exception as e:
+            raise _server_error("/replan", session_id, e) from None
 
     return _finalize_turn(session_id, turn)
 
@@ -1804,8 +1893,40 @@ def invoke_tool(tool_name: str, request: ToolInvokeRequest):
     else:
         _require_member(request.member_id)
 
+    # A tool that changes the plan or spends model/candidate calls is a turn in
+    # all but name: it holds a thread for as long as a replan does. It used to
+    # run with no per-session guard, no admission and no budget, so one guest
+    # firing replace_day in parallel could hold every thread in the pool
+    # (FC-5) and race a chat turn on the same canvas (FC-16). Read-only tools
+    # (summaries, totals, the shopping list) are deterministic and fast, and
+    # stay as cheap as the GET routes.
+    heavy = declared is not None and (declared.mutates or declared.uses_model)
+    if heavy and takes_session:
+        with _session_write(session_id), \
+                _turn_admission(session_id, request.member_id, guard_held=True), \
+                turn_budget.start():
+            # The conversation's message cap binds the tools too. swap_meal
+            # writes messages and used to hit the cap as a 500 halfway through;
+            # replace_day writes none and ignored it entirely (FC-4).
+            session = services.session_service.get_session(session_id)
+            if session is not None and session.is_at_message_limit:
+                raise _message_limit(
+                    f"/tools/{tool_name}", session_id,
+                    MessageLimitReached(session.max_messages),
+                )
+            return _run_tool(tools, tool_name, arguments)
+    if heavy:
+        with _turn_admission("-", request.member_id, guard_held=True), turn_budget.start():
+            return _run_tool(tools, tool_name, arguments)
+    return _run_tool(tools, tool_name, arguments)
+
+
+def _run_tool(tools, tool_name: str, arguments: dict) -> dict:
+    """Invoke one tool and map its outcome onto HTTP."""
     try:
         result = tools.invoke(tool_name, arguments)
+    except MessageLimitReached as exc:
+        raise _message_limit(f"/tools/{tool_name}", str(arguments.get("session_id") or "-"), exc) from None
     except tools.ToolError as exc:
         # Something the caller can fix — a bad day number, no plan yet — so it
         # is a 400 carrying member-facing prose, never a 500.
@@ -1823,19 +1944,40 @@ def invoke_tool(tool_name: str, request: ToolInvokeRequest):
 
 
 @router.get("/health")
-def health_check():
+async def health_check():
     """Liveness: is this process running and able to answer.
 
     Deliberately shallow and deliberately dependency-free. A liveness probe
     that fails when Groq or RecipeWrangler is down restarts a pod that is
     working perfectly — and restarting it does not bring the dependency back.
     Use `/ready` to decide whether to send traffic.
+
+    `async def`, so it runs on the event loop and never waits for a thread.
+    As a sync `def` it shared anyio's 40-thread pool with every planning turn,
+    and forty slow turns queued it past the probe's 5-second timeout — kubelet
+    then restarted a healthy pod and every turn in flight was lost (FC-5).
     """
     return {"status": "ok", "service": "foodchat"}
 
 
+#: The database check's own thread allowance and deadline. Separate from the
+#: default pool so a probe never queues behind turns, and bounded so a hung
+#: database answers "unavailable" inside the probe's timeout instead of
+#: hanging the probe.
+READY_DB_TIMEOUT_SECONDS = 3.0
+_probe_limiter = None
+
+
+def _database_ok() -> None:
+    db = SessionLocal()
+    try:
+        db.execute(sa_text("SELECT 1"))
+    finally:
+        db.close()
+
+
 @router.get("/ready")
-def readiness_check(response: Response):
+async def readiness_check(response: Response):
     """Readiness: can this process actually serve a request.
 
     Two classes of dependency, and only one of them can say no.
@@ -1852,15 +1994,23 @@ def readiness_check(response: Response):
     human reading it, and NOT failing on them keeps a recipe-service blip from
     taking the whole chat offline.
     """
+    import anyio
+
+    global _probe_limiter
+    if _probe_limiter is None:
+        _probe_limiter = anyio.CapacityLimiter(2)
+
     checks: Dict[str, str] = {}
 
     try:
-        db = SessionLocal()
-        try:
-            db.execute(sa_text("SELECT 1"))
-            checks["database"] = "ok"
-        finally:
-            db.close()
+        with anyio.fail_after(READY_DB_TIMEOUT_SECONDS):
+            await anyio.to_thread.run_sync(
+                _database_ok, limiter=_probe_limiter, abandon_on_cancel=True,
+            )
+        checks["database"] = "ok"
+    except TimeoutError:
+        logger.error("Readiness: database did not answer within %ss", READY_DB_TIMEOUT_SECONDS)
+        checks["database"] = "unavailable"
     except Exception as exc:  # noqa: BLE001
         logger.error("Readiness: database unreachable: %s", exc)
         checks["database"] = "unavailable"
@@ -1881,6 +2031,10 @@ def readiness_check(response: Response):
         "unsigned": "disabled (FOODCHAT_ALLOW_UNSIGNED)",
         "refusing": "missing",
     }[auth.mode()]
+
+    # Reported, never fatal: how busy the turn admission is right now.
+    load = admission.TURNS.in_flight()
+    checks["turns_in_flight"] = f"{load['turns']}/{load['limit'] or 'unbounded'}"
 
     required = ("database", "orchestrator")
     ready = (

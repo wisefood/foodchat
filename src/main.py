@@ -111,6 +111,20 @@ async def lifespan(app: FastAPI):
         target=_seed_prompts, name="langfuse-prompt-sync", daemon=True
     ).start()
 
+    # Optional: size anyio's worker pool, which every sync handler shares
+    # (40 by default). Turn admission (services.admission) already keeps the
+    # long-running turns to a fraction of it; raise this together with
+    # FOODCHAT_MAX_CONCURRENT_TURNS if a bigger pod should run more at once.
+    pool_size = (os.getenv("FOODCHAT_THREADPOOL_SIZE") or "").strip()
+    if pool_size:
+        try:
+            import anyio.to_thread
+
+            anyio.to_thread.current_default_thread_limiter().total_tokens = max(1, int(pool_size))
+            logger.info("Worker thread pool sized to %s", pool_size)
+        except Exception as exc:  # a bad value must not stop the pod
+            logger.warning("Ignoring FOODCHAT_THREADPOOL_SIZE=%r: %s", pool_size, exc)
+
     yield
 
     from backend.observability import flush_langfuse
