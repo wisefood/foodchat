@@ -23,6 +23,8 @@ import threading
 import time
 from typing import Optional
 
+from urllib.parse import quote
+
 import httpx
 
 from models.recipe import CandidateRecipe, ProfiledNutrition, RecipeEnrichment, ResolvedRecipe
@@ -453,6 +455,19 @@ def effective_diet(profile: dict) -> list[str]:
     return normalize_diet_tags(stated + stored)
 
 
+#: What a RecipeWrangler recipe id looks like: UUIDs, hex digests and
+#: `urn:recipe:...` URNs. Never a slash, `?`, `#`, `%`, a backslash or
+#: whitespace, never a dot segment.
+_RECIPE_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9:_.\-]{0,199}$")
+
+
+def valid_recipe_id(recipe_id) -> bool:
+    """Whether this is safe to use as one RecipeWrangler path segment."""
+    if not isinstance(recipe_id, str) or not _RECIPE_ID.match(recipe_id):
+        return False
+    return ".." not in recipe_id
+
+
 class RecipeCandidatesClient:
     """Thin, stateless HTTP client for RecipeWrangler candidate generation."""
 
@@ -677,10 +692,25 @@ class RecipeCandidatesClient:
         return [(rid, title) for rid, title in suggestions.items()]
 
     def fetch_recipe(self, recipe_id: str) -> Optional[ResolvedRecipe]:
-        """Fetch full recipe detail; None on failure (best-effort)."""
+        """Fetch full recipe detail; None on failure (best-effort).
+
+        The id comes from clients (`/compose` picks, stored favourites) and was
+        put into the URL as is: httpx normalises dot segments, so
+        `../../v2/tools` became `/api/v2/tools`, and `abc?x=1#y` injected a
+        query — arbitrary GETs on RecipeWrangler from FoodChat (FC-14). An id
+        that is not shaped like a recipe id is now refused before any request
+        (callers already treat None as "not found" and fall back to a name
+        search, which legacy title-shaped favourites need anyway), and a valid
+        one is percent-encoded into its single path segment.
+        """
+        if not valid_recipe_id(recipe_id):
+            logger.debug("Not a recipe id, not fetched: %.60r", recipe_id)
+            return None
         try:
             with httpx.Client(timeout=REQUEST_TIMEOUT_SECONDS) as client:
-                response = client.get(f"{self.base_url}/api/v1/recipes/{recipe_id}")
+                response = client.get(
+                    f"{self.base_url}/api/v1/recipes/{quote(str(recipe_id), safe='')}"
+                )
                 response.raise_for_status()
                 data = response.json()
         except httpx.HTTPError as e:

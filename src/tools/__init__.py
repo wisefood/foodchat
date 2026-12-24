@@ -180,6 +180,10 @@ def describe_tools(plan_type: Optional[str] = None) -> str:
     return "\n".join(lines)
 
 
+#: The ceiling for a string argument whose schema declares no `maxLength`.
+DEFAULT_MAX_STRING_CHARS = 500
+
+
 def _validate(tool_: Tool, arguments: dict) -> dict:
     """Check arguments against the declared schema. Deliberately small.
 
@@ -218,6 +222,12 @@ def _validate(tool_: Tool, arguments: dict) -> dict:
                 raise ToolError(f"{key} must be {hi} or less.")
         elif want == "string":
             args[key] = str(args[key])
+            # Bounded: `swap_meal.directive` becomes a stored message and
+            # `replace_day.note` joins the planner query, so an unbounded one
+            # walked around the 4,000-character message cap (FC-13).
+            limit = spec.get("maxLength") or DEFAULT_MAX_STRING_CHARS
+            if len(args[key]) > limit:
+                raise ToolError(f"{key} must be {limit} characters or fewer.")
             allowed = spec.get("enum")
             if allowed and args[key] not in allowed:
                 raise ToolError(

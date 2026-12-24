@@ -2,6 +2,7 @@ import datetime as _dt
 import logging
 import time
 from typing import Any
+from urllib.parse import quote
 
 from backend.platform import WISEFOOD, WiseFoodPool
 from models.household import HOUSEHOLD_FAVORITES_KEY, HOUSEHOLD_KEY, HouseholdContext
@@ -183,7 +184,7 @@ class ProfileService:
         """
         try:
             with self.client_pool.client() as client:
-                response = client.get(f"members/{member_id}/favorites")
+                response = client.get(f"members/{quote(str(member_id), safe='')}/favorites")
                 payload = response.json()
             rows = payload.get("result", payload) or []
             favorites = [r["recipe_id"] for r in rows if isinstance(r, dict) and r.get("recipe_id")]
@@ -203,7 +204,7 @@ class ProfileService:
         """
         try:
             with self.client_pool.client() as client:
-                response = client.get(f"members/{member_id}/adapted-recipes")
+                response = client.get(f"members/{quote(str(member_id), safe='')}/adapted-recipes")
                 payload = response.json()
             rows = payload.get("result", payload) or []
             adapted = {
@@ -236,7 +237,7 @@ class ProfileService:
         """
         try:
             client.post(
-                f"members/{member_id}/profile",
+                f"members/{quote(str(member_id), safe='')}/profile",
                 json={
                     "nutritional_preferences": {},
                     "dietary_groups": [],

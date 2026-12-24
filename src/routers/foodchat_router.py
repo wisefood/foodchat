@@ -48,6 +48,7 @@ from db import (
     db_get_message_by_id,
     db_list_feedback,
 )
+from models.planning_state import MAX_PANTRY_ITEM_CHARS, MAX_PANTRY_ITEMS
 from models.session import MealCourse
 from services import admission, plan_parameters, turn_budget
 from services.candidates_client import MEAL_SLOTS
@@ -76,13 +77,19 @@ MAX_MEMBER_ID_CHARS = 128
 MemberId = Annotated[str, Field(min_length=1, max_length=MAX_MEMBER_ID_CHARS)]
 MemberPath = Path(..., min_length=1, max_length=MAX_MEMBER_ID_CHARS)
 
+# Input bounds (FC-13). A household is a handful of people; a memory value is
+# a food or a condition; the pantry bounds live with the state they cap.
+MAX_DINERS = 12
+MAX_MEMORY_VALUE_CHARS = 100
+
 
 class CreateSessionRequest(BaseModel):
     member_id: MemberId
     # Household members this session cooks for (M3). The primary member is
     # always included; extra diners contribute hard constraints (allergies,
     # diets — union) and soft preferences (weighted below the primary's).
-    cooking_for: Optional[List[str]] = None
+    # Bounded: each entry costs several gateway calls (FC-13).
+    cooking_for: Optional[List[MemberId]] = Field(None, max_length=MAX_DINERS)
 
 
 class SessionResponse(BaseModel):
@@ -307,15 +314,20 @@ class ChatRequest(BaseModel):
 
 
 class MemorySuggestionModel(BaseModel):
-    """A consent nudge shown under an assistant message (M3)."""
-    id: str
-    kind: str            # like | dislike | cuisine | constraint | allergy_hint | standing_seed
-    value: str
-    statement: str
+    """A consent nudge shown under an assistant message (M3).
+
+    Echoed back by the client and written to the durable profile on accept,
+    so every field is bounded (FC-13) — generously above what FoodChat itself
+    generates, which is what a well-behaved client sends back.
+    """
+    id: str = Field(..., max_length=64)
+    kind: str = Field(..., max_length=32)   # like | dislike | cuisine | constraint | allergy_hint | standing_seed
+    value: str = Field(..., max_length=MAX_MEMORY_VALUE_CHARS)
+    statement: str = Field(..., max_length=1000)
     # What in the turn supports this, echoed back on accept and stored with the
     # memory. It is the answer to "why am I seeing this?" in the memory panel,
-    # and it was being extracted and then discarded.
-    evidence: Optional[str] = None
+    # and it was being extracted and then discarded. Stored truncated to 240.
+    evidence: Optional[str] = Field(None, max_length=1000)
 
 
 class CitationResponse(BaseModel):
@@ -511,8 +523,8 @@ class ComposePick(BaseModel):
     silently disappears from the plan.
     """
     meal_type: Literal[MEAL_SLOTS]
-    recipe_id: str = Field(min_length=1)
-    title: Optional[str] = None       # display name; also the id-miss fallback
+    recipe_id: str = Field(min_length=1, max_length=200)
+    title: Optional[str] = Field(None, max_length=200)   # display name; also the id-miss fallback
     day: Optional[int] = Field(default=None, ge=1, le=7)  # weekly plans only
 
 
@@ -546,7 +558,7 @@ class MemoryDecisionResponse(BaseModel):
 
 class SetDinersRequest(BaseModel):
     member_id: MemberId
-    cooking_for: List[str]
+    cooking_for: List[MemberId] = Field(..., max_length=MAX_DINERS)
 
 
 class DinersResponse(BaseModel):
@@ -1572,9 +1584,15 @@ class PlanningStateResponse(BaseModel):
 
 
 class PantryRequest(BaseModel):
-    """Pantry items, as the member typed them. Normalized server-side."""
+    """Pantry items, as the member typed them. Normalized server-side.
+
+    Bounded per request and in total (FC-13): the whole pantry goes into every
+    regeneration query, and POST is additive.
+    """
     member_id: MemberId
-    items: List[str] = Field(default_factory=list)
+    items: List[Annotated[str, Field(max_length=MAX_PANTRY_ITEM_CHARS)]] = Field(
+        default_factory=list, max_length=MAX_PANTRY_ITEMS,
+    )
 
 
 class RegenerateRequest(BaseModel):
@@ -1665,8 +1683,21 @@ def add_pantry_items(session_id: str, request: PantryRequest):
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="No usable pantry items provided",
         )
+
+    def add(state):
+        # Checked against what is there NOW, inside the guard: POST is
+        # additive, so the per-request cap alone did not bound the total.
+        new = [i for i in items if i not in state.pantry]
+        if len(state.pantry) + len(new) > MAX_PANTRY_ITEMS:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"The pantry holds up to {MAX_PANTRY_ITEMS} items. "
+                       "Remove some before adding more.",
+            )
+        return PlanningStateDelta(pantry_add=items)
+
     logger.info("[%s] Pantry += %d item(s)", session_id, len(items))
-    return _state_response(session_id, PlanningStateDelta(pantry_add=items))
+    return _state_response(session_id, add)
 
 
 @router.delete("/sessions/{session_id}/pantry/{item}", response_model=PlanningStateResponse)
@@ -1688,7 +1719,7 @@ def remove_pantry_item(
 class FacetRequest(BaseModel):
     """Facet values to add, from the live vocabulary."""
     member_id: MemberId
-    values: List[str] = Field(default_factory=list, max_length=12)
+    values: List[Annotated[str, Field(max_length=64)]] = Field(default_factory=list, max_length=12)
 
 
 @router.post("/sessions/{session_id}/facets", response_model=PlanningStateResponse)
@@ -1847,9 +1878,13 @@ def get_vocabularies():
 
 
 class ToolInvokeRequest(BaseModel):
-    """Invoke one tool. `member_id` proves ownership of the session it names."""
+    """Invoke one tool. `member_id` proves ownership of the session it names.
+
+    String arguments are bounded by each tool's schema (`maxLength`), checked
+    in `tools._validate`; the argument count is bounded here (FC-13).
+    """
     member_id: MemberId
-    arguments: Dict = Field(default_factory=dict)
+    arguments: Dict = Field(default_factory=dict, max_length=12)
 
 
 @router.get("/tools")

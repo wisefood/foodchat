@@ -379,7 +379,7 @@ def _summarize_daily_day(plan, day: int) -> dict:
     parameters={
         "type": "object",
         "properties": {
-            "session_id": {"type": "string", "description": "The conversation to read."},
+            "session_id": {"type": "string", "maxLength": 128, "description": "The conversation to read."},
             "plan_type": {
                 "type": "string", "enum": ["daily", "weekly"],
                 "description": "Which canvas to digest. Defaults to whichever "
@@ -465,7 +465,7 @@ def summarize_week(session_id: str, plan_type: str = "") -> dict:
     parameters={
         "type": "object",
         "properties": {
-            "session_id": {"type": "string", "description": "The conversation to read."},
+            "session_id": {"type": "string", "maxLength": 128, "description": "The conversation to read."},
             "day": {
                 "type": "integer", "minimum": 1, "maximum": 7,
                 "description": "On a weekly plan, 1 = Monday through 7 = "
@@ -542,7 +542,7 @@ def summarize_day(session_id: str, day: int, plan_type: str = "") -> dict:
     parameters={
         "type": "object",
         "properties": {
-            "session_id": {"type": "string", "description": "The conversation to read."},
+            "session_id": {"type": "string", "maxLength": 128, "description": "The conversation to read."},
             "plan_type": {
                 "type": "string", "enum": ["daily", "weekly"],
                 "description": "Which canvas to total. Defaults to daily.",
@@ -642,13 +642,14 @@ def plan_totals(session_id: str, plan_type: str = "daily") -> dict:
     parameters={
         "type": "object",
         "properties": {
-            "session_id": {"type": "string", "description": "The conversation to change."},
+            "session_id": {"type": "string", "maxLength": 128, "description": "The conversation to change."},
             "day": {
                 "type": "integer", "minimum": 1, "maximum": 7,
                 "description": "1 = Monday through 7 = Sunday.",
             },
             "note": {
                 "type": "string",
+                "maxLength": 200,
                 "description": (
                     "Optional steer for the new day, e.g. 'lighter' or "
                     "'something with the leftover rice'."
@@ -825,13 +826,14 @@ def replace_day(session_id: str, day: int, note: str = "") -> dict:
     parameters={
         "type": "object",
         "properties": {
-            "session_id": {"type": "string", "description": "The conversation to change."},
+            "session_id": {"type": "string", "maxLength": 128, "description": "The conversation to change."},
             "meal_type": {
                 "type": "string", "enum": ["breakfast", "lunch", "dinner"],
                 "description": "Which meal to replace.",
             },
             "directive": {
                 "type": "string",
+                "maxLength": 200,
                 "description": "What the new meal must be: 'lighter', 'quicker', "
                                "'vegetarian', 'something with zucchini'.",
             },
@@ -918,9 +920,10 @@ def _swap_request_line(
     parameters={
         "type": "object",
         "properties": {
-            "session_id": {"type": "string", "description": "The conversation whose plan to save."},
+            "session_id": {"type": "string", "maxLength": 128, "description": "The conversation whose plan to save."},
             "title": {
                 "type": "string",
+                "maxLength": 200,
                 "description": "What to call it — 'Meatless Monday', 'the "
                                "week I liked'. Optional; omit to save it "
                                "unnamed.",
@@ -985,7 +988,7 @@ def save_plan(session_id: str, title: str = "", saved: str = "true") -> dict:
     parameters={
         "type": "object",
         "properties": {
-            "session_id": {"type": "string", "description": "The conversation to read."},
+            "session_id": {"type": "string", "maxLength": 128, "description": "The conversation to read."},
             "plan_type": {
                 "type": "string", "enum": ["daily", "weekly"],
                 "description": "Which canvas. Defaults to whichever is active.",
