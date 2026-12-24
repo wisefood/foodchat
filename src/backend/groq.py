@@ -56,6 +56,15 @@ class RedactingChatGroq(ChatGroq):
 
         return super().invoke(pii.redact_messages(input), config, **kwargs)
 
+    # Serialised exactly as ChatGroq, so traces, run names and anything keyed
+    # on the model class (Langfuse, the usage callback) see no difference.
+    @classmethod
+    def lc_id(cls) -> list[str]:
+        return ChatGroq.lc_id()
+
+    def get_name(self, suffix=None, *, name=None) -> str:
+        return super().get_name(suffix, name=name or self.name or "ChatGroq")
+
 
 class GroqConnectionPool:
     """

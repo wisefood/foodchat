@@ -200,6 +200,15 @@ class TestRedactionTouchesOnlyWhatTheMemberWrote:
             client.invoke([HumanMessage(content=SECRET_SENTENCE)])
         assert "[PHONE]" in seen["content"]
 
+    def test_it_is_serialised_as_chatgroq(self):
+        """Traces and usage reporting key on the model class; nothing changes."""
+        from langchain_core.load import dumpd
+
+        from backend.groq import RedactingChatGroq
+
+        data = dumpd(RedactingChatGroq(model="m", api_key="gsk_x"))
+        assert data["id"][-1] == "ChatGroq" and data["name"] == "ChatGroq"
+
     def test_the_pool_hands_out_the_redacting_client(self):
         from backend.groq import GroqConnectionPool, RedactingChatGroq
 
