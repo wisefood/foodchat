@@ -267,6 +267,52 @@ def db_get_member_sessions(db: DBSession, member_id: str) -> list[SessionRow]:
     return db.query(SessionRow).filter(SessionRow.member_id == member_id).all()
 
 
+def db_list_member_sessions(
+    db: DBSession, member_id: str, limit: Optional[int] = None, offset: int = 0,
+) -> list:
+    """(SessionRow, message_count) for the member, oldest first — metadata
+    only: no plan payloads, no message bodies. `limit=None` is every session
+    (the gateway's erasure lists them all to delete them)."""
+    from sqlalchemy import func
+
+    counts = (
+        db.query(MessageRow.session_id, func.count(MessageRow.id).label("n"))
+        .group_by(MessageRow.session_id)
+        .subquery()
+    )
+    query = (
+        db.query(SessionRow, counts.c.n)
+        .outerjoin(counts, counts.c.session_id == SessionRow.session_id)
+        .filter(SessionRow.member_id == member_id)
+        .order_by(SessionRow.created_at.asc(), SessionRow.session_id.asc())
+    )
+    if offset:
+        query = query.offset(offset)
+    if limit is not None:
+        query = query.limit(limit)
+    return query.all()
+
+
+def db_member_canvas_pointers(db: DBSession, member_id: str) -> list:
+    """(session_id, daily_canvas, weekly_canvas) for each of the member's sessions."""
+    return (
+        db.query(SessionRow.session_id, SessionRow.daily_canvas, SessionRow.weekly_canvas)
+        .filter(SessionRow.member_id == member_id)
+        .all()
+    )
+
+
+def db_plan_created_at(db: DBSession, plan_ids: list) -> list:
+    """(plan_id, session_id, created_at) for these plans — no payloads."""
+    if not plan_ids:
+        return []
+    return (
+        db.query(MealPlanRow.id, MealPlanRow.session_id, MealPlanRow.created_at)
+        .filter(MealPlanRow.id.in_(plan_ids))
+        .all()
+    )
+
+
 def db_update_canvases(
     db: DBSession,
     session_id: str,

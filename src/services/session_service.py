@@ -16,7 +16,11 @@ is frozen and a fresh canvas for the new type is started.
 import copy
 import json
 import logging
+import os
+import threading
+import time
 import uuid
+from collections import OrderedDict
 from datetime import datetime as dt, timezone as _tz
 from typing import Dict, List, Optional
 
@@ -29,6 +33,9 @@ from db import (
     db_get_session,
     db_delete_session,
     db_get_member_sessions,
+    db_list_member_sessions,
+    db_member_canvas_pointers,
+    db_plan_created_at,
     db_add_message,
     db_get_messages,
     db_update_canvases,
@@ -157,11 +164,152 @@ def _daily_plan_size(meal_plan) -> Optional[int]:
         return None
 
 
+def _env_number(name: str, default: float) -> float:
+    try:
+        return max(0.0, float((os.getenv(name) or "").strip() or default))
+    except ValueError:
+        return default
+
+
+class SessionCache:
+    """A bounded, dict-shaped cache of hydrated sessions (FC-7).
+
+    The cache in front of the database was a plain dict that nothing ever
+    evicted: every session anyone opened stayed in memory, with every plan
+    version and up to 200 messages, until the pod hit its 1 GiB limit and
+    was OOM-killed — losing every turn in flight, exactly like a probe
+    failure. The database is the source of truth (the replica-safety tests
+    prove a cold load is complete), so dropping a cold entry costs one reload.
+
+    * **Idle TTL** (`FOODCHAT_SESSION_CACHE_TTL`, 30 min): an entry untouched
+      that long is dropped.
+    * **Size** (`FOODCHAT_SESSION_CACHE_SIZE`, 500): past it, the least
+      recently used entries go — except ones touched in the last few minutes.
+      A turn holds a reference to its `Session` and writes through
+      `get_session`; evicting it mid-turn would hand the next lookup a fresh
+      copy and split the session in two. So recently used entries are kept
+      past the soft size, up to a hard ceiling (4x) that only sessions with a
+      turn in flight survive.
+
+    Implements the slice of the dict API the service (and its tests) use.
+    """
+
+    #: Kept regardless of size for this long after their last use: more than
+    #: a turn's whole life (the turn guard expires after 120 s).
+    PROTECT_SECONDS = 180.0
+
+    def __init__(self, maxsize: Optional[int] = None, ttl: Optional[float] = None):
+        self.maxsize = int(_env_number("FOODCHAT_SESSION_CACHE_SIZE", 500) if maxsize is None else maxsize)
+        self.ttl = float(_env_number("FOODCHAT_SESSION_CACHE_TTL", 1800) if ttl is None else ttl)
+        self._data: "OrderedDict[str, Session]" = OrderedDict()
+        self._touched: Dict[str, float] = {}
+        self._lock = threading.RLock()
+
+    # -- dict surface ------------------------------------------------------ #
+
+    def get(self, key, default=None):
+        with self._lock:
+            if key not in self._data:
+                return default
+            if self.ttl and time.monotonic() - self._touched.get(key, 0.0) > self.ttl:
+                self._drop(key)
+                return default
+            self._data.move_to_end(key)
+            self._touched[key] = time.monotonic()
+            return self._data[key]
+
+    def __getitem__(self, key):
+        value = self.get(key, _MISSING)
+        if value is _MISSING:
+            raise KeyError(key)
+        return value
+
+    def __setitem__(self, key, value) -> None:
+        with self._lock:
+            self._data[key] = value
+            self._data.move_to_end(key)
+            self._touched[key] = time.monotonic()
+            self._evict()
+
+    def __contains__(self, key) -> bool:
+        return self.get(key, _MISSING) is not _MISSING
+
+    def __len__(self) -> int:
+        with self._lock:
+            return len(self._data)
+
+    def pop(self, key, default=None):
+        with self._lock:
+            self._touched.pop(key, None)
+            return self._data.pop(key, default)
+
+    def values(self):
+        with self._lock:
+            return list(self._data.values())
+
+    def keys(self):
+        with self._lock:
+            return list(self._data.keys())
+
+    def items(self):
+        with self._lock:
+            return list(self._data.items())
+
+    def clear(self) -> None:
+        with self._lock:
+            self._data.clear()
+            self._touched.clear()
+
+    # -- eviction ---------------------------------------------------------- #
+
+    def _drop(self, key) -> None:
+        self._data.pop(key, None)
+        self._touched.pop(key, None)
+
+    def _evict(self) -> None:
+        now = time.monotonic()
+        # LRU order is touch order, so the expired entries are at the front.
+        while self._data and self.ttl:
+            oldest = next(iter(self._data))
+            if now - self._touched.get(oldest, 0.0) <= self.ttl:
+                break
+            self._drop(oldest)
+        if not self.maxsize:
+            return
+        hard_cap = self.maxsize * 4
+        busy = None
+        for key in list(self._data):
+            if len(self._data) <= self.maxsize:
+                break
+            recent = now - self._touched.get(key, 0.0) < self.PROTECT_SECONDS
+            if recent and len(self._data) <= hard_cap:
+                break   # everything after this one is more recent still
+            if busy is None:
+                busy = _sessions_with_a_turn_in_flight()
+            if key in busy:
+                continue
+            self._drop(key)
+
+
+_MISSING = object()
+
+
+def _sessions_with_a_turn_in_flight() -> set:
+    """Session ids a turn is running on right now — never evicted."""
+    try:
+        from services.orchestrator_service import OrchestratorService
+
+        with OrchestratorService._turn_lock:
+            return set(OrchestratorService._turns_in_flight)
+    except Exception:  # noqa: BLE001 — eviction must never fail a request
+        return set()
+
+
 class SessionService:
     """Hybrid session store: metadata + messages → SQLite; plan objects → in-memory + SQLite."""
 
     def __init__(self):
-        self._sessions: Dict[str, Session] = {}
+        self._sessions = SessionCache()
 
     # ------------------------------------------------------------------ #
     # Session lifecycle                                                    #
@@ -183,7 +331,9 @@ class SessionService:
         session = self._sessions.get(session_id)
 
         if session is None:
-            session = self._load_from_db(session_id)
+            # Owner checked on the bare row first: a non-owner probing ids must
+            # not make this process hydrate and cache someone else's session.
+            session = self._load_from_db(session_id, owner=member_id)
 
         if session is None:
             return None
@@ -199,11 +349,13 @@ class SessionService:
 
         return session
 
-    def _load_from_db(self, session_id: str) -> Optional[Session]:
+    def _load_from_db(self, session_id: str, owner: Optional[str] = None) -> Optional[Session]:
         db = SessionLocal()
         try:
             row = db_get_session(db, session_id)
             if not row:
+                return None
+            if owner is not None and row.member_id != owner:
                 return None
 
             user_profile = json.loads(row.user_profile)
@@ -339,7 +491,37 @@ class SessionService:
         finally:
             db.close()
 
+    def list_member_sessions(
+        self, member_id: str, limit: Optional[int] = None, offset: int = 0,
+    ) -> list[dict]:
+        """The member's sessions as listing rows, from one metadata query.
+
+        What `/members/{id}/sessions` (the sidebar, the dashboard and the
+        gateway's erasure) needs is a title, a state and a message count. It
+        used to hydrate EVERY session — all plan versions, up to 200 messages
+        each — into the cache to read those, which is how listing one busy
+        member's history could grow memory without bound (FC-7).
+        """
+        db = SessionLocal()
+        try:
+            rows = db_list_member_sessions(db, member_id, limit=limit, offset=offset)
+        finally:
+            db.close()
+        return [
+            {
+                "session_id": row.session_id,
+                "member_id": row.member_id,
+                "title": row.title,
+                "state": row.state or "ready",
+                "message_count": int(count or 0),
+                "created_at": _aware(row.created_at),
+            }
+            for row, count in rows
+        ]
+
     def get_member_sessions(self, member_id: str) -> list[Session]:
+        """Every session of the member, fully hydrated. Prefer
+        `list_member_sessions` for anything that only lists them."""
         db = SessionLocal()
         try:
             rows = db_get_member_sessions(db, member_id)
@@ -361,15 +543,35 @@ class SessionService:
         should this member cook today" means "their newest canvas". Returns
         None when no session has a plan yet.
         """
-        best: Optional[Session] = None
-        best_ts = None
-        for session in self.get_member_sessions(member_id):
-            ts = session.active_canvas_updated_at
-            if ts is None:
+        # Two light queries — the canvas pointers, then the created_at of the
+        # plans they point at — and ONE session hydrated: the winner. This used
+        # to hydrate every session the member ever had on each dashboard load.
+        db = SessionLocal()
+        try:
+            pointers = db_member_canvas_pointers(db, member_id)
+            current: dict[str, str] = {}
+            for session_id, daily, weekly in pointers:
+                for blob in (daily, weekly):
+                    try:
+                        plan_id = (json.loads(blob) or {}).get("current_id") if blob else None
+                    except (TypeError, ValueError):
+                        plan_id = None
+                    if plan_id:
+                        current[str(plan_id)] = session_id
+            stamps = db_plan_created_at(db, list(current))
+        finally:
+            db.close()
+
+        best_session, best_ts = None, None
+        for plan_id, plan_session, created_at in stamps:
+            if current.get(plan_id) != plan_session or created_at is None:
                 continue
+            ts = _aware(created_at)
             if best_ts is None or ts > best_ts:
-                best, best_ts = session, ts
-        return best
+                best_session, best_ts = plan_session, ts
+        if best_session is None:
+            return None
+        return self.get_session(best_session, member_id=member_id)
 
     def list_sessions(self) -> list[Session]:
         return list(self._sessions.values())

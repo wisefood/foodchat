@@ -858,25 +858,26 @@ def get_member_saved_plans(member_id: str = MemberPath):
 
 
 @router.get("/members/{member_id}/sessions", response_model=List[SessionResponse])
-def get_member_sessions(member_id: str = MemberPath):
-    """Get all sessions for a specific member.
+def get_member_sessions(
+    member_id: str = MemberPath,
+    limit: Optional[int] = Query(None, ge=1, le=500, description="Page size; omit for every session"),
+    offset: int = Query(0, ge=0, description="Sessions to skip, oldest first"),
+):
+    """Get all sessions for a specific member (optionally one page of them).
 
     The route the isolation requirement is really about: it lists someone's
     whole conversation history from their id alone.
+
+    Metadata only, from one query — it used to load every session in full to
+    read three fields (FC-7). Without `limit` it returns every session, as it
+    always has: the gateway's account erasure lists them all to delete them.
     """
     _require_member(member_id)
-    sessions = services.session_service.get_member_sessions(member_id)
-    return [
-        SessionResponse(
-            session_id=s.session_id,
-            title=s.title,
-            member_id=s.member_id,
-            state=s.state,
-            message_count=len(s.conversation),
-            created_at=s.created_at,
-        )
-        for s in sessions
-    ]
+    # Called directly (tests, internal callers) the defaults are Query objects.
+    limit = limit if isinstance(limit, int) else None
+    offset = offset if isinstance(offset, int) else 0
+    rows = services.session_service.list_member_sessions(member_id, limit=limit, offset=offset)
+    return [SessionResponse(**row) for row in rows]
 
 
 class MemberCurrentPlansResponse(BaseModel):
